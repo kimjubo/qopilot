@@ -131,6 +131,39 @@ fn get(s: str, path: [str]) -> Option<str> {
     return Option.Some(substr(s, i, e))
 }
 
+// 아직 다 안 온 JSON에서 맨 바깥 글 값 하나를 온 데까지 읽는다.
+struct Open { text: str, done: bool }
+fn get_open(s: str, name: str) -> Option<Open> {
+    var i = _ws(s, 0)
+    if _at(s, i) != '{' { return Option.None }
+    i += 1
+    while i < len(s) {
+        i = _ws(s, i)
+        if _at(s, i) != '"' { return Option.None }
+        let e = _text_end(s, i)
+        if e < 0 { return Option.None }
+        let hit = substr(s, i + 1, e - 1) == name
+        i = _ws(s, e)
+        if _at(s, i) != ':' { return Option.None }
+        i = _ws(s, i + 1)
+        if hit {
+            if _at(s, i) != '"' { return Option.None }
+            let z = _text_end(s, i)
+            if z > 0 { return Option.Some(Open { text: _plain(s, i, z), done: true }) }
+            // 끝에 걸친 \\n, \\uXXXX 조각은 다음에 읽는다.
+            var to = len(s)
+            for k in max(i + 1, len(s) - 12)..len(s) { if s[k] == '\\' { to = k; break } }
+            return Option.Some(Open { text: _plain(s, i, to + 1), done: false })
+        }
+        let z = _skip(s, i)
+        if z < 0 { return Option.None }
+        i = _ws(s, z)
+        if _at(s, i) != ',' { return Option.None }
+        i += 1
+    }
+    return Option.None
+}
+
 test "꺼내기" {
     let s = "{{ \"a\" : [1, {{\"b\":\"가\\n\\uAC00\\ud83d\\ude00\\\"\"}}], \"c\": true, \"d\\\"}}\": [] }}"
     assert(or(get(s, ["a", "1", "b"]), "") == "가\n가😀\"")
@@ -153,4 +186,10 @@ test "깨진 글" {
             assert(is_some(g) || true)
         }
     }
+}
+test "오는 중인 글" {
+    match get_open("{{\"heard\":\"안녕\",\"reply\":\"응. 반", "reply") { Some(o) => { assert(o.text == "응. 반" && !o.done) } None => assert(false) }
+    match get_open("{{\"heard\":\"안녕\",\"re", "heard") { Some(o) => { assert(o.text == "안녕" && o.done) } None => assert(false) }
+    match get_open("{{\"reply\":\"가\\", "reply") { Some(o) => { assert(o.text == "가" && !o.done) } None => assert(false) }
+    match get_open("{{\"heard\":\"안", "reply") { Some(o) => assert(false) None => {} }
 }

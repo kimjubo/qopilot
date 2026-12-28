@@ -1,7 +1,9 @@
-// 개발용 검사: 다섯 마리를 크게 기울여도 그림이 창 가장자리에서 안 잘리는지 본다. jubo run src/edge.jubo
+// 개발용 검사: 여섯 친구를 크게 기울여도 그림이 창 가장자리에서 안 잘리는지 본다. jubo run src/edge.jubo
 use m
 use animals
 use draw
+use nuri
+use flat
 
 // 양옆과 위 가장자리에 그림이 닿으면 잘린 것이다. 바닥은 발이 닿는 곳이라 안 본다.
 fn cut(c: draw.Canvas) -> i64 {
@@ -30,6 +32,28 @@ fn main() {
                 draw.render(a, g, q, mut c)
                 let n = cut(c)
                 if n > 0 { print(a.name, "기울기", r, "자세", k, "잘린 점", n) }
+                bad += n
+            }
+        }
+    }
+    // 누리는 바닥까지 본다(그림자는 끄고).
+    let art = nuri.shapes()
+    var f = flat.canvas(100)
+    for r in [-0.6, 0.0, 0.6] {
+        for side in [1.0, -1.0] {
+            for k in 0..3 {
+                var q = flat.rest()
+                q.flip = side
+                q.shadow = 0.0
+                if k == 0 { q.arm_l = 1.4; q.arm_r = 1.1; q.tall = 1.08 }
+                q.lean = r
+                // 손 흔들 때는 조금만 기운다.
+                if k == 1 { q.arm_r = 0.95; q.mark = 1.0; q.lean = r * 0.25 }
+                if k == 2 { q.tall = 0.72; q.phone = 1.0 }
+                flat.render(art, q, mut f)
+                var n = 0
+                for j in 0..100 { for at in [j, 9900 + j, j * 100, j * 100 + 99] { if f.bytes[at * 4 + 3] > 40 { n += 1 } } }
+                if n > 0 { print("누리 기울기", r, "쪽", side, "자세", k, "잘린 점", n) }
                 bad += n
             }
         }

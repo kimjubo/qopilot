@@ -8,8 +8,8 @@ const MICROSOFT = 2
 struct Turn { me: bool, text: str }
 struct Reply { heard: str, text: str, act: str }
 
-fn persona(name: str, kind: str, now: str) -> str {
-    return "너는 컴퓨터 바탕화면에 사는 작은 {kind} '{name}'이고, 사용자의 친구이자 비서다. 항상 짧은 한국어 반말로 답한다. 결론부터 말하고 보통 1~3문장으로 끝낸다. 자세히 알려 달라고 할 때만 길게 쓴다. 마크다운, 표, 이모지는 쓰지 않는다. 모르면 모른다고 한다. 날씨나 뉴스 같은 실시간 정보는 볼 수 없다고 솔직히 말한다. 지금 시각은 {now}이다."
+fn persona(name: str, kind: str, tone: str, now: str) -> str {
+    return "너는 컴퓨터 바탕화면에 사는 작은 {kind} '{name}'이고, 사용자의 친구이자 비서다. {tone} 같이 사는 친구는 다람쥐 토리(살림꾼), 여우 노을(감성파), 고슴도치 뾰미(까칠한 검토자), 부엉이 별부(박사), 토끼 모찌(위로), 초록 친구 누리(길잡이)다. 앞선 대화는 다른 친구가 했을 수도 있지만 너는 네 성격대로 답한다. 성격은 양념이다. 답의 정확함이 먼저고, 버릇말은 한 답에 많아야 한 번 쓴다. 심각하거나 급한 일에는 농담과 버릇말을 뺀다. 항상 짧은 한국어 반말로 답한다. 결론부터 말하고 보통 1~3문장으로 끝낸다. 자세히 알려 달라고 할 때만 길게 쓴다. 마크다운, 표, 이모지는 쓰지 않는다. 모르면 모른다고 한다. 날씨나 뉴스 같은 실시간 정보는 볼 수 없다고 솔직히 말한다. 지금 시각은 {now}이다."
 }
 const ACTS = "[\"none\",\"jump\",\"dance\",\"sleep\",\"come\",\"wave\"]"
 
@@ -29,10 +29,11 @@ fn gemini_body(who: str, past: [Turn], text: str, audio: str, only_text: bool) -
     } }
     o += "{{\"role\":\"user\",\"parts\":["
     if len(audio) > 0 { o += "{{\"inlineData\":{{\"mimeType\":\"audio/wav\",\"data\":\"" + audio + "\"}}}}" } else { o += "{{\"text\":" + json.quote(text) + "}}" }
-    o += "]}}],\"generationConfig\":{{\"maxOutputTokens\":4096,\"thinkingConfig\":{{\"thinkingLevel\":\"LOW\"}},\"responseMimeType\":\"application/json\",\"responseSchema\":{{\"type\":\"OBJECT\",\"properties\":{{\"heard\":{{\"type\":\"STRING\"}},\"reply\":{{\"type\":\"STRING\"}},\"act\":{{\"type\":\"STRING\",\"enum\":" + ACTS + "}}}},\"required\":[\"heard\",\"reply\",\"act\"],\"propertyOrdering\":[\"heard\",\"reply\",\"act\"]}}}}}}"
+    o += "]}}],\"generationConfig\":{{\"maxOutputTokens\":4096,\"thinkingConfig\":{{\"thinkingLevel\":\"MINIMAL\"}},\"responseMimeType\":\"application/json\",\"responseSchema\":{{\"type\":\"OBJECT\",\"properties\":{{\"heard\":{{\"type\":\"STRING\"}},\"reply\":{{\"type\":\"STRING\"}},\"act\":{{\"type\":\"STRING\",\"enum\":" + ACTS + "}}}},\"required\":[\"heard\",\"reply\",\"act\"],\"propertyOrdering\":[\"heard\",\"reply\",\"act\"]}}}}}}"
     return o
 }
-fn gemini_reply(body: str) -> Option<Reply> {
+// 응답 한 덩이에서 모델이 쓴 글만 꺼낸다(생각은 뺀다).
+fn parts_text(body: str) -> str {
     var text = ""
     for i in 0..20 {
         let n = str(i)
@@ -40,6 +41,21 @@ fn gemini_reply(body: str) -> Option<Reply> {
             if or(json.get(p, ["thought"]), "") != "true" { text += or(json.get(p, ["text"]), "") }
         } }
     }
+    return text
+}
+// 흘러오는 응답: raw에 쌓다가 "data: {...}" 줄이 끝날 때마다 글을 text에 붙인다.
+fn flow(mut raw: str, mut text: str, bit: str) {
+    append(mut raw, bit)
+    var from = 0
+    for i in 0..len(raw) {
+        if raw[i] == '\n' {
+            if i - from > 6 && substr(raw, from, from + 5) == "data:" { text += parts_text(substr(raw, from + 5, i)) }
+            from = i + 1
+        }
+    }
+    raw = substr(raw, from, len(raw))
+}
+fn gemini_reply(text: str) -> Option<Reply> {
     if len(text) == 0 { return Option.None }
     match json.get(text, ["reply"]) {
         Some(r) => return Option.Some(Reply { heard: trim(or(json.get(text, ["heard"]), "")), text: tidy(r), act: or(json.get(text, ["act"]), "none") })
@@ -49,6 +65,27 @@ fn gemini_reply(body: str) -> Option<Reply> {
             return Option.Some(Reply { heard: "", text: tidy(text), act: "none" })
         }
     }
+}
+// 쓸 모델을 차례로. 말로 할 때는 제일 빠른 것부터. 다 떨어지면 빈 글.
+fn model(voice: bool, step: i64) -> str {
+    var list = ["gemini-helium", "gemini-3.5-flash-lite", "gemini-flash-latest"]
+    if voice { list = ["gemini-3.5-flash-lite", "gemini-helium", "gemini-flash-latest"] }
+    if step >= len(list) { return "" }
+    return clone(list[step])
+}
+// 마지막 예비 모델은 MINIMAL을 모를 수 있어서 LOW로 바꿔 보낸다.
+fn replace_one(s: str, a: str, b: str) -> str {
+    for i in 0..len(s) - len(a) + 1 { if s[i] == a[0] && substr(s, i, i + len(a)) == a { return substr(s, 0, i) + b + substr(s, i + len(a), len(s)) } }
+    return clone(s)
+}
+// from 뒤로 끝난 문장이 있으면 마지막 문장이 끝나는 자리, 없으면 from.
+fn sentence_end(s: str, from: i64) -> i64 {
+    var at = from
+    for i in from..len(s) - 1 {
+        let c = s[i]
+        if (c == '.' || c == '!' || c == '?' || c == '~') && (s[i + 1] == ' ' || s[i + 1] == '\n') || c == '\n' { if i + 1 - from >= 6 { at = i + 1 } }
+    }
+    return at
 }
 fn gemini_error(status: i64, body: str) -> str {
     let why = or(json.get(body, ["error", "message"]), "")
@@ -65,8 +102,9 @@ fn copilot_body(who: str, past: [Turn], text: str) -> str {
     return o + "사용자: " + text + "\n\n위 마지막 말에 대한 네 답만 써라."
 }
 fn copilot_error(code: i64, out: str) -> str {
-    if code == -1 { return "깃허브 코파일럿 CLI가 없어. 명령 프롬프트에서 winget install GitHub.Copilot 을 실행한 뒤, 오른쪽 클릭 메뉴에서 로그인해 줘." }
+    if code == -1 { return "터미널용 깃허브 코파일럿(Copilot CLI)을 못 찾았어. VS Code 확장이나 데스크톱 앱과는 다른 거야. 나를 누르면 설치 창을 열게." }
     if has_text(out, "uthenticat") || has_text(out, "/login") { return "깃허브 코파일럿 로그인이 필요해. 나를 누르면 로그인 창을 열게." }
+    if has_text(out, "unknown option") || has_text(out, "unexpected argument") { return "코파일럿 CLI가 오래됐어. 나를 누르면 새 판을 깔게." }
     if code == 124 { return "코파일럿이 2분 동안 답이 없어서 멈췄어." }
     return "코파일럿 오류: " + cut(tidy(out), 200)
 }
@@ -136,7 +174,7 @@ fn command(s: str) -> str {
         "come:이리와:이리와봐:와봐:여기로와:일로와", "wake:일어나:일어나봐:기상", "wave:안녕:하이:안뇽",
         "time:몇시:몇시야:지금몇시:지금몇시야", "hide:숨어:숨어있어:저리가", "bye:종료:종료해:앱꺼", "stop:그만:조용:조용히해:그만말해:멈춰",
         "pet0:다람쥐:다람쥐로바꿔:다람쥐로바꿔줘:토리", "pet1:여우:여우로바꿔:여우로바꿔줘:노을", "pet2:고슴도치:고슴도치로바꿔:고슴도치로바꿔줘:뾰미",
-        "pet3:부엉이:부엉이로바꿔:부엉이로바꿔줘:별부", "pet4:토끼:토끼로바꿔:토끼로바꿔줘:모찌",
+        "pet3:부엉이:부엉이로바꿔:부엉이로바꿔줘:별부", "pet4:토끼:토끼로바꿔:토끼로바꿔줘:모찌", "pet5:누리:누리로바꿔:누리로바꿔줘:누리불러줘",
         "ai0:제미나이로바꿔:제미나이로바꿔줘:제미나이써", "ai1:코파일럿으로바꿔:코파일럿으로바꿔줘:코파일럿써",
     ]
     for row in table {
@@ -155,7 +193,7 @@ fn command(s: str) -> str {
 }
 
 test "명령" {
-    assert(command("점프해!") == "jump" && command(" 이리 와 ") == "come" && command("토끼로 바꿔 줘") == "pet4" && command("지금 몇 시야?") == "time")
+    assert(command("점프해!") == "jump" && command(" 이리 와 ") == "come" && command("토끼로 바꿔 줘") == "pet4" && command("누리로 바꿔 줘") == "pet5" && command("지금 몇 시야?") == "time")
     assert(command("잠자는 법 알려 줘") == "" && command("") == "" && command("토끼는 뭘 먹어?") == "")
 }
 test "제미나이 묻고 답하기" {
@@ -168,13 +206,24 @@ test "제미나이 묻고 답하기" {
     let a = gemini_body("친구", past, "", "QUJD", true)
     assert(or(json.get(a, ["contents", "0", "parts", "0", "inlineData", "data"]), "") == "QUJD")
     let inner = json.quote("{{\"heard\":\"안녕\",\"reply\":\"**응** 안녕\",\"act\":\"wave\"}}")
-    match gemini_reply("{{\"candidates\":[{{\"content\":{{\"parts\":[{{\"thought\":true,\"text\":\"음\"}},{{\"text\":{inner}}}]}}}}]}}") {
+    match gemini_reply(parts_text("{{\"candidates\":[{{\"content\":{{\"parts\":[{{\"thought\":true,\"text\":\"음\"}},{{\"text\":{inner}}}]}}}}]}}")) {
         Some(r) => assert(r.heard == "안녕" && r.text == "응 안녕" && r.act == "wave")
         None => fail("답을 못 읽음")
     }
-    assert(!is_some(gemini_reply("")) && !is_some(gemini_reply("{{\"candidates\":[]}}")))
+    assert(!is_some(gemini_reply("")) && !is_some(gemini_reply(parts_text("{{\"candidates\":[]}}"))))
 }
 test "글 도구" {
     assert(cut("가나다", 4) == "가..." && cut("가", 9) == "가" && percent("가 a") == "%EA%B0%80%20a" && letters("가a나") == 3)
     assert(has_text("abc", "bc") && !has_text("a", "abc") && trim(" \n") == "" && tidy("**가**\r\n") == "가")
+}
+test "흘러오는 답" {
+    var raw = ""
+    var text = ""
+    let one = "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"가나\"}}]}}}}]}}\r\n\r\n"
+    flow(mut raw, mut text, substr(one, 0, 30))
+    assert(text == "")
+    flow(mut raw, mut text, substr(one, 30, len(one)) + one)
+    assert(text == "가나가나" && raw == "")
+    assert(sentence_end("그래, 좋아. 그리고", 0) == len("그래, 좋아.") && sentence_end("아직 안 끝난 3.5 말", 0) == 0)
+    assert(replace_one("a MIN b", "MIN", "LOW") == "a LOW b" && model(true, 0) != model(false, 0) && model(true, 3) == "")
 }

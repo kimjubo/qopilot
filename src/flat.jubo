@@ -1,0 +1,337 @@
+// 납작한 만화 그림(누리): 점으로 된 모양을 자세에 맞춰 옮기고, 남색 테두리와 색을 매끈하게 칠한다.
+use m
+use nuri
+
+// 자세. 각도는 라디안. 팔은 0이 원본 그대로, +가 위로 듦.
+struct Pose {
+    flip: f64,                              // 1 오른쪽 보기, -1 왼쪽 보기(그 사이는 도는 중)
+    lean: f64, tall: f64, arm_l: f64, arm_r: f64, foot_l: f64, foot_r: f64, stride: f64,
+    look_x: f64, look_y: f64, blink: f64, eyes: i64, mouth: f64, shadow: f64, phone: f64, mark: f64,
+}
+const EYE_OPEN = 0
+const EYE_HAPPY = 1
+const EYE_SHUT = 2
+const EYE_DIZZY = 3
+const EYE_WIDE = 4
+
+const NAVY = 0x132145
+const GREEN = 0x63c5b7
+const CREAM = 0xfcf4ea
+const BLUE = 0x3c63ae
+const CORAL = 0xf47964
+const LINE = 6.6         // 테두리 굵기(원본 그대로)
+const FIT = 0.00178      // 원본 한 점이 창 한 변의 몇 배인지
+const GROUND = 0.955     // 발바닥 높이
+
+struct Canvas { side: i64, r: [f64], g: [f64], b: [f64], a: [f64], acc: [f64], gap: [f64], bytes: str }
+// 칠할 모양 하나. open이면 끝이 가늘어지는 열린 선(몸에 붙은 팔).
+struct Part { p: [f64], fill: i64, line: f64, open: bool }
+
+fn rest() -> Pose {
+    return Pose { flip: 1.0, lean: 0.0, tall: 1.0, arm_l: 0.0, arm_r: 0.0, foot_l: 0.0, foot_r: 0.0, stride: 0.0,
+        look_x: 0.0, look_y: 0.0, blink: 1.0, eyes: EYE_OPEN, mouth: 0.0, shadow: 1.0, phone: 0.0, mark: 0.0 }
+}
+fn canvas(side: i64) -> Canvas {
+    let n = side * side
+    return Canvas { side: side, r: [0.0; n], g: [0.0; n], b: [0.0; n], a: [0.0; n], acc: [0.0; n + 2], gap: [99.0; n], bytes: "" }
+}
+
+// ---- 점 옮기기 ----
+fn _move(p: [f64], dx: f64, dy: f64) -> [f64] {
+    var o = clone(p)
+    for i in 0..len(o) { if i & 1 == 0 { o[i] += dx } else { o[i] += dy } }
+    return o
+}
+fn _scale(p: [f64], cx: f64, cy: f64, kx: f64, ky: f64) -> [f64] {
+    var o = clone(p)
+    for i in 0..len(o) { if i & 1 == 0 { o[i] = cx + (p[i] - cx) * kx } else { o[i] = cy + (p[i] - cy) * ky } }
+    return o
+}
+fn _turn(p: [f64], cx: f64, cy: f64, by: f64) -> [f64] {
+    var o = clone(p)
+    let c = cos(by)
+    let s = sin(by)
+    for k in 0..len(o) / 2 {
+        let x = p[k * 2] - cx
+        let y = p[k * 2 + 1] - cy
+        o[k * 2] = cx + x * c - y * s
+        o[k * 2 + 1] = cy + x * s + y * c
+    }
+    return o
+}
+// 몸 전체의 기울기, 늘어남. 땅에서는 발 쪽을, 공중에서는 몸 가운데를 축으로 기운다.
+fn _body(p: [f64], q: Pose) -> [f64] {
+    return _turn(_scale(p, 0.0, -30.0, 1.0 + (1.0 - q.tall) * 0.5, q.tall), 0.0, -30.0 - 200.0 * (1.0 - q.shadow), q.lean)
+}
+fn _foot(p: [f64], q: Pose, lift: f64, dx: f64) -> [f64] { return _turn(_move(p, dx, 0.0 - lift), 0.0, -230.0, q.lean * (1.0 - q.shadow)) }
+fn _part(p: [f64], fill: i64, line: f64) -> Part { return Part { p: clone(p), fill: fill, line: line, open: false } }
+fn _arm(p: [f64]) -> Part { return Part { p: clone(p), fill: GREEN, line: LINE, open: true } }
+fn _spiral(cx: f64, cy: f64, t: f64) -> [f64] {
+    var o: [f64] = []
+    for k in 0..34 {
+        let a = k as f64 * 0.42 + t
+        let r = 2.0 + k as f64 * 0.85
+        push(mut o, cx + cos(a) * r)
+        push(mut o, cy + sin(a) * r)
+    }
+    return o
+}
+
+// 자세대로 모양을 차례로 쌓는다. 뒤에 넣은 것이 위에 그려진다.
+fn figure(art: [[f64]], q: Pose) -> [Part] {
+    var o: [Part] = []
+    push(mut o, _part(_foot(art[nuri.FOOT_L], q, q.foot_l, q.stride), BLUE, LINE))
+    push(mut o, _part(_foot(art[nuri.FOOT_R], q, q.foot_r, 0.0 - q.stride), BLUE, LINE))
+    push(mut o, _part(_body(art[nuri.BODY], q), GREEN, LINE))
+    push(mut o, _part(_body(art[nuri.BADGE], q), BLUE, 0.0))
+    // 얼굴 판은 조금, 눈코입은 더 움직여서 고개를 돌리는 것처럼 보인다.
+    push(mut o, _part(_body(_move(art[nuri.FACE], q.look_x * 4.0, q.look_y * -3.0), q), CREAM, 0.0))
+    let lx = q.look_x * 11.0
+    let ly = q.look_y * -8.0
+    for i in nuri.CHEEK_1..nuri.CHEEK_4 + 1 { push(mut o, _part(_body(_move(art[i], lx, ly), q), CORAL, 0.0)) }
+    let ex = [-44.0, 91.5]
+    let ey = [-277.5, -307.0]
+    if q.eyes == EYE_OPEN || q.eyes == EYE_WIDE {
+        var k = 1.0
+        var up = 0.0
+        if q.eyes == EYE_WIDE { k = 1.12; up = -9.0 }
+        let shut = max(q.blink, 0.07)
+        for i in 0..2 {
+            push(mut o, _part(_body(_move(_scale(art[nuri.EYE_L + i], ex[i], ey[i], k, k * shut), lx, ly), q), NAVY, 0.0))
+            if shut > 0.45 { push(mut o, _part(_body(_move(_scale(art[nuri.GLINT_L + i], ex[i], ey[i], k, k * shut), lx * 1.35, ly * 1.35), q), CREAM, 0.0)) }
+            push(mut o, _part(_body(_move(art[nuri.BROW_L + i], lx, ly + up + (1.0 - shut) * 5.0), q), NAVY, 0.0))
+        }
+    } else if q.eyes == EYE_DIZZY {
+        for i in 0..2 { push(mut o, Part { p: _body(_move(_spiral(ex[i], ey[i], clock() * 5.0), lx, ly), q), fill: -1, line: 3.2, open: false }) }
+    } else {
+        var way = 1.0
+        if q.eyes == EYE_SHUT { way = -0.8 }
+        for i in 0..2 { push(mut o, _part(_body(_move(_scale(art[nuri.ARC_L + i], ex[i], ey[i], 1.0, way), lx, ly), q), NAVY, 0.0)) }
+    }
+    if q.mouth < 0.09 { push(mut o, _part(_body(_move(art[nuri.SMILE], lx, ly), q), NAVY, 0.0)) }
+    else {
+        let kx = 0.62 + 0.38 * min(q.mouth, 1.0)
+        let ky = 0.25 + 0.75 * min(q.mouth, 1.0)
+        push(mut o, _part(_body(_move(_scale(art[nuri.MOUTH], 28.0, -262.0, kx, ky), lx, ly), q), NAVY, 0.0))
+        push(mut o, _part(_body(_move(_scale(art[nuri.TONGUE], 28.0, -262.0, kx, ky), lx, ly), q), CORAL, 0.0))
+    }
+    if q.phone > 0.4 {   // 덜 꺼낸 휴대폰은 안 그린다. 팔이 점처럼 작아 보인다.
+        // 원본의 휴대폰 자세
+        let k = min(q.phone, 1.0)
+        push(mut o, _part(_body(_scale(art[nuri.FIST], -92.0, -165.0, k, k), q), GREEN, LINE))
+        push(mut o, _part(_body(_scale(art[nuri.PHONE], 150.0, -170.0, k, k), q), BLUE, LINE))
+        for i in nuri.LENS_1..nuri.LENS_3 + 1 { push(mut o, _part(_body(_scale(art[i], 150.0, -170.0, k, k), q), CREAM, 0.0)) }
+        push(mut o, _part(_body(_scale(art[nuri.GRIP], 150.0, -170.0, k, k), q), GREEN, LINE))
+    } else {
+        push(mut o, _arm(_body(_turn(art[nuri.ARM_L], -112.0, -168.0, q.arm_l), q)))
+        if q.arm_r > 0.45 { push(mut o, _arm(_body(_turn(art[nuri.ARM_UP], 150.0, -190.0, 0.95 - min(q.arm_r, 1.15)), q))) }
+        else { push(mut o, _arm(_body(_turn(art[nuri.ARM_R], 140.0, -190.0, 0.0 - q.arm_r), q))) }
+    }
+    if q.mark > 0.05 {
+        let k = min(q.mark, 1.0)
+        for i in nuri.MARK_1..nuri.MARK_3 + 1 { push(mut o, _part(_body(_scale(_move(art[i], -26.0, 14.0), 190.0, -340.0, k, k), q), CORAL, 0.0)) }
+    }
+    return o
+}
+
+// ---- 칠하기 ----
+fn _over(mut c: Canvas, i: i64, col: m.V3, a: f64) {
+    let k = 1.0 - a
+    c.r[i] = c.r[i] * k + col.x * a
+    c.g[i] = c.g[i] * k + col.y * a
+    c.b[i] = c.b[i] * k + col.z * a
+    c.a[i] = c.a[i] * k + a
+}
+struct Box { x0: i64, y0: i64, x1: i64, y1: i64 }
+fn _box(p: [f64], more: f64, side: i64) -> Box {
+    var x0 = 1000000.0
+    var y0 = 1000000.0
+    var x1 = -1000000.0
+    var y1 = -1000000.0
+    for k in 0..len(p) / 2 {
+        x0 = min(x0, p[k * 2])
+        x1 = max(x1, p[k * 2])
+        y0 = min(y0, p[k * 2 + 1])
+        y1 = max(y1, p[k * 2 + 1])
+    }
+    return Box { x0: max(0, (x0 - more) as i64 - 1), y0: max(0, (y0 - more) as i64 - 1), x1: min(side - 1, (x1 + more) as i64 + 1), y1: min(side - 1, (y1 + more) as i64 + 1) }
+}
+fn _far(p: [f64], a: i64, b: i64) -> f64 {
+    let x = p[b * 2] - p[a * 2]
+    let y = p[b * 2 + 1] - p[a * 2 + 1]
+    return sqrt(x * x + y * y)
+}
+fn _thin(half: f64, from_end: f64) -> f64 { return half * min(1.0, 0.3 + from_end / half * 0.13) }
+// 선: 점마다 가장 가까운 선까지의 거리를 재서 칠한다.
+fn _stroke(mut c: Canvas, p: [f64], half: f64, closed: bool, thin: bool, col: m.V3) {
+    let s = c.side
+    let n = len(p) / 2
+    let b = _box(p, half + 1.0, s)
+    if b.x0 > b.x1 || b.y0 > b.y1 { return }
+    for y in b.y0..b.y1 + 1 { for x in b.x0..b.x1 + 1 { c.gap[y * s + x] = 99.0 } }
+    var last = n - 1
+    if closed { last = n }
+    var whole = 0.0
+    if thin { for k in 0..last { whole += _far(p, k, k + 1) } }
+    var gone = 0.0
+    for k in 0..last {
+        let j = (k + 1) % n
+        let ax = p[k * 2]
+        let ay = p[k * 2 + 1]
+        let dx = p[j * 2] - ax
+        let dy = p[j * 2 + 1] - ay
+        let long = dx * dx + dy * dy
+        // 팔이 몸에 붙는 두 끝은 원본처럼 가늘어진다.
+        var h0 = half
+        var h1 = half
+        if thin {
+            h0 = _thin(half, min(gone, whole - gone))
+            gone += _far(p, k, j)
+            h1 = _thin(half, min(gone, whole - gone))
+        }
+        let h = max(h0, h1)
+        let x0 = max(b.x0, (min(ax, ax + dx) - h - 1.0) as i64)
+        let x1 = min(b.x1, (max(ax, ax + dx) + h + 1.0) as i64)
+        let y0 = max(b.y0, (min(ay, ay + dy) - h - 1.0) as i64)
+        let y1 = min(b.y1, (max(ay, ay + dy) + h + 1.0) as i64)
+        for y in y0..y1 + 1 {
+            for x in x0..x1 + 1 {
+                let px = x as f64 + 0.5 - ax
+                let py = y as f64 + 0.5 - ay
+                var t = 0.0
+                if long > 0.0 { t = m.clamp((px * dx + py * dy) / long, 0.0, 1.0) }
+                let ex = px - dx * t
+                let ey = py - dy * t
+                let d = sqrt(ex * ex + ey * ey) - h0 - (h1 - h0) * t
+                if d < c.gap[y * s + x] { c.gap[y * s + x] = d }
+            }
+        }
+    }
+    for y in b.y0..b.y1 + 1 {
+        for x in b.x0..b.x1 + 1 {
+            let d = c.gap[y * s + x]
+            if d < 0.5 { _over(mut c, y * s + x, col, min(0.5 - d, 1.0)) }
+        }
+    }
+}
+// 속: 변마다 덮은 넓이를 줄 따라 더해서 가장자리까지 정확히 칠한다.
+fn _fill(mut c: Canvas, p: [f64], col: m.V3) {
+    let s = c.side
+    let n = len(p) / 2
+    let b = _box(p, 0.0, s)
+    if b.x0 > b.x1 || b.y0 > b.y1 { return }
+    let right = s as f64 - 1.001
+    for k in 0..n {
+        let j = (k + 1) % n
+        var x0 = p[k * 2]
+        var y0 = p[k * 2 + 1]
+        var x1 = p[j * 2]
+        var y1 = p[j * 2 + 1]
+        if y0 == y1 { continue }
+        var way = 1.0
+        if y0 > y1 {
+            way = -1.0
+            let tx = x0
+            let ty = y0
+            x0 = x1
+            y0 = y1
+            x1 = tx
+            y1 = ty
+        }
+        let slope = (x1 - x0) / (y1 - y0)
+        for y in max(0, floor(y0) as i64)..min(s, ceil(y1) as i64) {
+            let top = max(y0, y as f64)
+            let low = min(y1, y as f64 + 1.0)
+            let h = low - top
+            if h <= 0.0 { continue }
+            let u = m.clamp(x0 + (top - y0) * slope, 0.0, right)
+            let v = m.clamp(x0 + (low - y0) * slope, 0.0, right)
+            let l = min(u, v)
+            let r = max(u, v)
+            let first = l as i64
+            let last = r as i64
+            let at = y * s
+            if first == last {
+                // 한 칸 안에서 끝나는 변
+                let part = ((l + r) * 0.5 - first as f64) * h * way
+                c.acc[at + first] += h * way - part
+                c.acc[at + first + 1] += part
+            } else {
+                var from = l
+                for x in first..last + 1 {
+                    let to = min(r, x as f64 + 1.0)
+                    let bit = h * (to - from) / (r - l) * way
+                    let part = ((from + to) * 0.5 - x as f64) * bit
+                    c.acc[at + x] += bit - part
+                    c.acc[at + x + 1] += part
+                    from = to
+                }
+            }
+        }
+    }
+    for y in b.y0..b.y1 + 1 {
+        var sum = 0.0
+        for x in b.x0..min(s, b.x1 + 2) {
+            let i = y * s + x
+            sum += c.acc[i]
+            c.acc[i] = 0.0
+            let a = min(abs(sum), 1.0)
+            if a > 0.003 { _over(mut c, i, col, a) }
+        }
+    }
+}
+
+fn render(art: [[f64]], q: Pose, mut c: Canvas) {
+    let s = c.side
+    let unit = s as f64 * FIT
+    var parts = figure(art, q)
+    // 도는 중에도 종이처럼 사라지지는 않게 한다.
+    var fx = q.flip
+    if abs(fx) < 0.22 { if fx < 0.0 { fx = -0.22 } else { fx = 0.22 } }
+    var lo = s as f64
+    var hi = 0.0
+    var top = s as f64
+    var low = 0.0
+    for i in 0..len(parts) {
+        let edge = parts[i].line * unit + 1.5
+        for k in 0..len(parts[i].p) / 2 {
+            let x = s as f64 * 0.5 + parts[i].p[k * 2] * fx * unit
+            let y = s as f64 * GROUND + parts[i].p[k * 2 + 1] * unit
+            parts[i].p[k * 2] = x
+            parts[i].p[k * 2 + 1] = y
+            lo = min(lo, x - edge)
+            hi = max(hi, x + edge)
+            top = min(top, y - edge)
+            low = max(low, y + edge)
+        }
+    }
+    for i in 0..s * s { c.r[i] = 0.0; c.g[i] = 0.0; c.b[i] = 0.0; c.a[i] = 0.0 }
+    if q.shadow > 0.02 {
+        let cy = s as f64 * (GROUND + 0.004)
+        let w = 165.0 * unit
+        let h = 15.0 * unit
+        for y in max(0, (cy - h) as i64)..min(s, (cy + h) as i64 + 1) {
+            for x in max(0, (s as f64 * 0.5 - w) as i64)..min(s, (s as f64 * 0.5 + w) as i64 + 1) {
+                let u = (x as f64 + 0.5 - s as f64 * 0.5) / w
+                let v = (y as f64 + 0.5 - cy) / h
+                let d = u * u + v * v
+                if d < 1.0 { _over(mut c, y * s + x, m.rgb(NAVY), (1.0 - m.smooth(0.3, 1.0, d)) * 0.22 * q.shadow) }
+            }
+        }
+    }
+    // 창 밖으로 나간 만큼만 안쪽으로 민다.
+    let dx = max(0.0, 0.0 - lo) - max(0.0, hi - s as f64)
+    let dy = max(0.0, 0.0 - top) - max(0.0, low - s as f64)
+    for part in parts {
+        let p = _move(part.p, dx, dy)
+        if part.line > 0.0 { _stroke(mut c, p, part.line * unit, !part.open && part.fill >= 0, part.open, m.rgb(NAVY)) }
+        if part.fill >= 0 { _fill(mut c, p, m.rgb(part.fill)) }
+    }
+    clear(mut c.bytes)
+    for i in 0..s * s {
+        push(mut c.bytes, (c.b[i] * 255.0 + 0.5) as u8)
+        push(mut c.bytes, (c.g[i] * 255.0 + 0.5) as u8)
+        push(mut c.bytes, (c.r[i] * 255.0 + 0.5) as u8)
+        push(mut c.bytes, (c.a[i] * 255.0 + 0.5) as u8)
+    }
+}

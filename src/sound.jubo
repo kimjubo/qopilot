@@ -17,7 +17,7 @@ fn loud(s: str) -> f64 {
     }
     return sqrt(e / n as f64)
 }
-// 0.1초쯤 되는 조각을 하나씩 넣는다. 말하다가 1.1초 조용하면 끝.
+// 0.1초쯤 되는 조각을 하나씩 넣는다. 말하다가 0.7초 조용하면 끝.
 fn hear(mut e: Ear, bit: str) -> Heard {
     let dt = (len(bit) / 2) as f64 / RATE as f64
     let v = loud(bit)
@@ -34,7 +34,7 @@ fn hear(mut e: Ear, bit: str) -> Heard {
         // 딱 소리 한 번은 말로 안 친다.
         if e.talk < 0.25 && e.quiet > 0.5 { e.talk = 0.0 }
     }
-    if e.talk >= 0.25 && e.quiet > 1.1 { return Heard.Done }
+    if e.talk >= 0.25 && e.quiet > 0.7 { return Heard.Done }
     if e.time > 25.0 { if e.talk >= 0.25 { return Heard.Done }; return Heard.Nothing }
     if e.talk == 0.0 && e.time > 7.0 { return Heard.Nothing }
     if e.talk == 0.0 && len(e.pcm) > RATE * 2 {
@@ -93,7 +93,7 @@ test "말 구간" {
         if n >= 10 && n < 25 { v = 3000 }
         match hear(mut e, _tone(v)) { More => n += 1 Done => done = true Nothing => fail("못 들음") }
     }
-    assert(done && n > 34 && n < 40, "끝난 때 {n}")
+    assert(done && n > 30 && n < 35, "끝난 때 {n}")
     assert(len(wav(e.pcm)) == len(e.pcm) + 44)
 }
 test "조용하면 그만" {

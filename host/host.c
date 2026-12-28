@@ -372,7 +372,19 @@ static void store(const char *name, int64_t n, const void *d, DWORD dn) {
 static void drop(const char *name, int64_t n) { wchar_t *p = place(name, n); DeleteFileW(p); free(p); }
 
 /* ---- HTTPS ---- */
-typedef struct { int id; char *text; size_t n; } Job;
+typedef struct { int id, flow; char *text; size_t n; } Job;
+/* 접속은 앱이 켜져 있는 동안 하나를 돌려쓴다. 프록시 찾기와 암호 악수를 매번 하지 않기 위해서다. */
+static HINTERNET net(void) {
+    static HINTERNET s; static LONG lock;
+    while (InterlockedCompareExchange(&lock, 1, 0)) Sleep(1);
+    if (!s) {
+        s = WinHttpOpen(L"Qopilot/1.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, 0, 0, 0);
+        if (!s) s = WinHttpOpen(L"Qopilot/1.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 0, 0, 0);
+        if (s) WinHttpSetTimeouts(s, 10000, 10000, 30000, 60000);
+    }
+    InterlockedExchange(&lock, 0);
+    return s;
+}
 static DWORD WINAPI http_run(void *p) {
     Job *j = p;
     char *body = strstr(j->text, "\n\n"), *line = strchr(j->text, '\n');
@@ -392,10 +404,8 @@ static DWORD WINAPI http_run(void *p) {
 #ifndef QOPILOT_DEV
     if (!tls) goto done;
 #endif
-    s = WinHttpOpen(L"Qopilot/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, 0, 0, 0);
-    if (!s) s = WinHttpOpen(L"Qopilot/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 0, 0, 0);
+    s = net();
     if (!s) goto done;
-    WinHttpSetTimeouts(s, 10000, 10000, 30000, 60000);
     c = WinHttpConnect(s, host, u.nPort, 0);
     if (c) r = WinHttpOpenRequest(c, wm, u.lpszUrlPath, 0, 0, 0, tls ? WINHTTP_FLAG_SECURE : 0);
     if (!r) goto done;
@@ -412,21 +422,30 @@ static DWORD WINAPI http_run(void *p) {
     if (WinHttpSendRequest(r, 0, 0, bn ? body + 2 : 0, (DWORD)bn, (DWORD)bn, 0) && WinHttpReceiveResponse(r, 0)) {
         DWORD k = sizeof status;
         WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, 0, &status, &k, 0);
+        size_t all = 0;
         for (;;) {
-            DWORD got = 0;
-            char *q = realloc(out, on + 65536);
+            /* 온 만큼만 바로 읽는다. 흘려 받기(flow)면 조각마다 넘긴다. */
+            DWORD got = 0, have = 0;
+            if (!WinHttpQueryDataAvailable(r, &have)) { status = 0; break; }
+            if (!have) break;
+            if (have > 65536) have = 65536;
+            char *q = realloc(out, on + have);
             if (!q) break;
             out = q;
-            if (!WinHttpReadData(r, out + on, 65536, &got)) { status = 0; break; }
+            if (!WinHttpReadData(r, out + on, have, &got)) { status = 0; break; }
             if (!got) break;
-            on += got;
-            if (on > (8u << 20)) break;
+            on += got; all += got;
+            if (j->flow && status == 200) {
+                char h[32]; snprintf(h, sizeof h, "part %d\n", j->id);
+                emit2(0, h, out, on); on = 0;
+            }
+            if (all > (8u << 20)) break;
         }
     }
 done:
     if (r) WinHttpCloseHandle(r);
     if (c) WinHttpCloseHandle(c);
-    if (s) WinHttpCloseHandle(s);
+    if (!j->id) { free(out); free(j->text); free(j); return 0; }   /* 미리 연결하기 */
     char h[64]; snprintf(h, sizeof h, "http %d %lu\n", j->id, status);
     emit2(0, h, out, on);
     SecureZeroMemory(j->text, j->n);
@@ -435,15 +454,65 @@ done:
 }
 
 /* ---- 깃허브 코파일럿 CLI ---- */
+/* 앱을 켠 뒤에 설치한 것도 찾도록 PATH를 레지스트리에서 새로 읽어 우리 것에 보탠다. */
+static void fresh_path(void) {
+    enum { N = 32767 };
+    wchar_t *all = calloc(N + 1, sizeof *all), *one = calloc(N + 1, sizeof *one);
+    const struct { HKEY k; const wchar_t *sub; } from[] = {{HKEY_CURRENT_USER, L"Environment"}, {HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"}};
+    static wchar_t *first;
+    if (!first) { first = calloc(N + 1, sizeof *first); GetEnvironmentVariableW(L"PATH", first, N); }
+    lstrcpynW(all, first, N);
+    for (int i = 0; i < 2; i++) {
+        DWORD z = N * sizeof *one;
+        /* RegGetValue가 %이름%도 풀어 준다. */
+        if (!RegGetValueW(from[i].k, from[i].sub, L"Path", RRF_RT_REG_SZ, 0, one, &z) && wcslen(all) + wcslen(one) + 2 < N) { wcscat(all, L";"); wcscat(all, one); }
+    }
+    SetEnvironmentVariableW(L"PATH", all);
+    free(all); free(one);
+}
+/* 이름만 같은 창 프로그램(데스크톱 앱)을 고르면 답 없이 매달린다. 콘솔 프로그램인지 파일 머리를 본다. */
+static int is_cli(const wchar_t *p) {
+    size_t k = wcslen(p);
+    if (k > 4 && !_wcsicmp(p + k - 4, L".cmd")) return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES;
+    HANDLE f = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, OPEN_EXISTING, 0, 0);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    BYTE b[4096] = {0}; DWORD got = 0;
+    int ok = ReadFile(f, b, sizeof b, &got, 0) && got > 64 && b[0] == 'M' && b[1] == 'Z';
+    CloseHandle(f);
+    DWORD at = 0; if (ok) memcpy(&at, b + 60, 4);
+    return ok && at + 0x5E <= got && b[at] == 'P' && b[at + 1] == 'E' && b[at + 0x5C] == 3;
+}
 static int find_copilot(wchar_t *out) {
-    static const wchar_t *spots[] = {L"%LOCALAPPDATA%\\Microsoft\\WinGet\\Links\\copilot.exe", L"%ProgramFiles%\\WinGet\\Links\\copilot.exe", L"%APPDATA%\\npm\\copilot.cmd"};
+    fresh_path();
+    SetEnvironmentVariableW(L"COPILOT_AUTO_UPDATE", L"false");   /* 물을 때마다 새 판을 받느라 늦지 않게 */
+    static const wchar_t *spots[] = {L"%LOCALAPPDATA%\\GitHubCopilotCLI\\copilot.exe", L"%ProgramFiles%\\GitHubCopilotCLI\\copilot.exe", L"%LOCALAPPDATA%\\Microsoft\\WinGet\\Links\\copilot.exe", L"%ProgramFiles%\\WinGet\\Links\\copilot.exe", L"%APPDATA%\\npm\\copilot.cmd", L"%ProgramFiles%\\nodejs\\copilot.cmd"};
     wchar_t *f;
     /* 현재 폴더는 찾지 않는다. 남이 둔 copilot.exe를 실행하지 않기 위해서다. */
     wchar_t *path = calloc(32768, sizeof *path);
     GetEnvironmentVariableW(L"PATH", path, 32767);
-    int ok = SearchPathW(path, L"copilot.exe", 0, MAX_PATH, out, &f) || SearchPathW(path, L"copilot.cmd", 0, MAX_PATH, out, &f);
+    int ok = 0;
+    /* 이름이 같은 다른 코파일럿 앱을 피하려고 CLI가 깔리는 자리를 먼저 본다. */
+    for (int i = 0; !ok && i < 6; i++) { ExpandEnvironmentStringsW(spots[i], out, MAX_PATH); ok = is_cli(out); }
+    if (!ok) {
+        wchar_t pat[MAX_PATH]; WIN32_FIND_DATAW fd;
+        ExpandEnvironmentStringsW(L"%LOCALAPPDATA%\\Microsoft\\WinGet\\Packages\\GitHub.Copilot_*", pat, MAX_PATH);
+        HANDLE h = FindFirstFileW(pat, &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            pat[wcslen(pat) - wcslen(L"GitHub.Copilot_*")] = 0;
+            _snwprintf(out, MAX_PATH - 1, L"%ls%ls\\copilot.exe", pat, fd.cFileName); out[MAX_PATH - 1] = 0;
+            ok = is_cli(out);
+            FindClose(h);
+        }
+    }
+    /* PATH의 폴더를 하나씩 본다. 앞에 다른 코파일럿이 있어도 뒤의 CLI를 찾는다. */
+    wchar_t *next = path;
+    while (!ok && next) {
+        wchar_t *one = next, *semi = wcschr(next, L';');
+        if (semi) { *semi = 0; next = semi + 1; } else next = 0;
+        if (!*one) continue;
+        ok = (SearchPathW(one, L"copilot.exe", 0, MAX_PATH, out, &f) && is_cli(out)) || (SearchPathW(one, L"copilot.cmd", 0, MAX_PATH, out, &f) && is_cli(out));
+    }
     free(path);
-    for (int i = 0; !ok && i < 3; i++) { ExpandEnvironmentStringsW(spots[i], out, MAX_PATH); ok = GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES; }
     return ok;
 }
 static void command(wchar_t *cmd, size_t n, const wchar_t *exe, const wchar_t *args) {
@@ -452,21 +521,38 @@ static void command(wchar_t *cmd, size_t n, const wchar_t *exe, const wchar_t *a
     else _snwprintf(cmd, n, L"\"%ls\" %ls", exe, args);
     cmd[n - 1] = 0;
 }
+/* 오류 글은 따로 모은다. 답에 경고가 섞이면 그대로 읽어 버리기 때문이다. */
+typedef struct { HANDLE h; char b[8192]; DWORD n; } Errs;
+static DWORD WINAPI errs(void *p) {
+    Errs *e = p; char t[1024]; DWORD got;
+    while (ReadFile(e->h, t, sizeof t, &got, 0) && got) { DWORD k = min(got, (DWORD)sizeof e->b - e->n); memcpy(e->b + e->n, t, k); e->n += k; }
+    return 0;
+}
 typedef struct { HANDLE h; char *b; DWORD n; } Feed;
 static DWORD WINAPI feed(void *p) { Feed *f = p; DWORD k; WriteFile(f->h, f->b, f->n, &k, 0); CloseHandle(f->h); return 0; }
-static DWORD WINAPI killer(void *p) { HANDLE *h = p; if (WaitForSingleObject(h[0], 120000) == WAIT_TIMEOUT) TerminateJobObject(h[1], 124); return 0; }
+static volatile LONG cop_id;   /* 지금 기다리는 질문. 바뀌면 옛 것은 끈다. */
+typedef struct { HANDLE p, job; int id; } Watch;
+static DWORD WINAPI killer(void *p) {
+    Watch *w = p;
+    for (int i = 0; i < 600; i++) {
+        if (WaitForSingleObject(w->p, 200) != WAIT_TIMEOUT) return 0;
+        if (cop_id != w->id) break;
+    }
+    TerminateJobObject(w->job, 124);
+    return 0;
+}
 static DWORD WINAPI copilot_run(void *p) {
     Job *j = p;
     wchar_t exe[MAX_PATH], cmd[2048];
     char *out = 0; size_t on = 0; DWORD rc = (DWORD)-1;
     if (find_copilot(exe)) {
         /* 묻고 답하기만 시킨다. 파일, 명령, 인터넷 도구는 전부 막는다. 질문은 명령줄이 아니라 표준 입력으로 준다. */
-        command(cmd, 2048, exe, L"-s --no-ask-user --no-color --no-custom-instructions --disable-builtin-mcps --available-tools= --deny-tool=shell --deny-tool=write --deny-tool=read --deny-tool=url --deny-tool=memory");
+        command(cmd, 2048, exe, L"-s --stream on --reasoning-effort low --no-ask-user --no-color --no-custom-instructions --disable-builtin-mcps --available-tools= --deny-tool=shell --deny-tool=write --deny-tool=read --deny-tool=url --deny-tool=memory");
         SECURITY_ATTRIBUTES sa = {sizeof sa, 0, TRUE};
-        HANDLE ir, iw, or_, ow;
-        CreatePipe(&ir, &iw, &sa, 0); CreatePipe(&or_, &ow, &sa, 0);
-        SetHandleInformation(iw, HANDLE_FLAG_INHERIT, 0); SetHandleInformation(or_, HANDLE_FLAG_INHERIT, 0);
-        STARTUPINFOW si = {.cb = sizeof si, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = ir, .hStdOutput = ow, .hStdError = ow};
+        HANDLE ir, iw, or_, ow, er, ew;
+        CreatePipe(&ir, &iw, &sa, 0); CreatePipe(&or_, &ow, &sa, 0); CreatePipe(&er, &ew, &sa, 0);
+        SetHandleInformation(iw, HANDLE_FLAG_INHERIT, 0); SetHandleInformation(or_, HANDLE_FLAG_INHERIT, 0); SetHandleInformation(er, HANDLE_FLAG_INHERIT, 0);
+        STARTUPINFOW si = {.cb = sizeof si, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = ir, .hStdOutput = ow, .hStdError = ew};
         PROCESS_INFORMATION pi = {0};
         wchar_t *dir = place("empty", 5);
         CreateDirectoryW(dir, 0);
@@ -475,37 +561,52 @@ static DWORD WINAPI copilot_run(void *p) {
         SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li);
         BOOL ok = CreateProcessW(0, cmd, 0, 0, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, 0, dir, &si, &pi);
         free(dir);
-        CloseHandle(ir); CloseHandle(ow);
+        CloseHandle(ir); CloseHandle(ow); CloseHandle(ew);
         if (ok) {
             AssignProcessToJobObject(job, pi.hProcess);
             ResumeThread(pi.hThread);
             Feed f = {iw, j->text, (DWORD)j->n};
-            HANDLE hs[2] = {pi.hProcess, job};
-            HANDLE t1 = CreateThread(0, 0, feed, &f, 0, 0), t2 = CreateThread(0, 0, killer, hs, 0, 0);
+            Errs *e = calloc(1, sizeof *e); e->h = er;
+            HANDLE t3 = CreateThread(0, 0, errs, e, 0, 0);
+            Watch hs = {pi.hProcess, job, j->id};
+            HANDLE t1 = CreateThread(0, 0, feed, &f, 0, 0), t2 = CreateThread(0, 0, killer, &hs, 0, 0);
             for (;;) {
                 char *q = realloc(out, on + 65536); DWORD got = 0;
                 if (!q) break;
                 out = q;
                 if (!ReadFile(or_, out + on, 65536, &got, 0) || !got) break;
+                char ph[32]; snprintf(ph, sizeof ph, "part %d\n", j->id);
+                emit2(0, ph, out + on, got);
                 on += got;
                 if (on > (4u << 20)) { TerminateJobObject(job, 125); break; }
             }
             WaitForSingleObject(t2, INFINITE); WaitForSingleObject(t1, 2000);
             GetExitCodeProcess(pi.hProcess, &rc);
+            /* 자식의 자식이 관을 쥐고 있으면 조금만 기다리고 끊는다. */
+            if (WaitForSingleObject(t3, 2000) == WAIT_TIMEOUT) { TerminateJobObject(job, 0); WaitForSingleObject(t3, INFINITE); }
+            if ((rc || !on) && e->n) { char *q = realloc(out, on + e->n); if (q) { out = q; memcpy(out + on, e->b, e->n); on += e->n; } }
+            free(e); CloseHandle(t3);
             CloseHandle(t1); CloseHandle(t2); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
         } else CloseHandle(iw);
-        CloseHandle(or_); CloseHandle(job);
+        CloseHandle(or_); CloseHandle(er); CloseHandle(job);
     }
     char h[64]; snprintf(h, sizeof h, "copilot %d %d\n", j->id, (int)rc);
     emit2(0, h, out, on);
     free(out); free(j->text); free(j);
     return 0;
 }
+/* 사용자가 말풍선이나 메뉴에서 설치를 고르면, 보이는 창에서 마이크로소프트 winget으로 깐다. */
+static void copilot_install(void) {
+    wchar_t cmd[] = L"cmd.exe /d /k where /q winget || start https://github.com/github/copilot-cli/releases/latest & where /q winget && winget install --id GitHub.Copilot -e --source winget && echo. && echo Done. Close this window and click Qopilot to sign in.";
+    STARTUPINFOW si = {.cb = sizeof si}; PROCESS_INFORMATION pi;
+    if (CreateProcessW(0, cmd, 0, 0, FALSE, CREATE_NEW_CONSOLE, 0, 0, &si, &pi)) { CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+}
 static void copilot_login(void) {
     wchar_t exe[MAX_PATH], cmd[2048];
     if (!find_copilot(exe)) { emit("copilot 0 -1\n"); return; }
     STARTUPINFOW si = {.cb = sizeof si}; PROCESS_INFORMATION pi;
-    command(cmd, 2048, exe, L"login");
+    /* 실패하면 까닭을 읽을 수 있게 창을 남긴다. */
+    _snwprintf(cmd, 2047, L"cmd.exe /d /s /k \"\"%ls\" login\"", exe); cmd[2047] = 0;
     if (CreateProcessW(0, cmd, 0, 0, FALSE, CREATE_NEW_CONSOLE, 0, 0, &si, &pi)) { CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
 }
 
@@ -543,8 +644,9 @@ out:
 /* ---- 목소리 ---- */
 static HANDLE say_ev;
 static CRITICAL_SECTION say_mu;
-static wchar_t *say_text;
-static int say_gen;
+typedef struct Line { struct Line *next; int gen; wchar_t t[]; } Line;
+static Line *say_line;             /* 읽을 문장 줄 */
+static volatile int say_cut;       /* 늘어나면 지금 읽던 것도 멈춘다 */
 static DWORD WINAPI say_run(void *p) {
     (void)p;
     CoInitializeEx(0, COINIT_MULTITHREADED);
@@ -554,16 +656,16 @@ static DWORD WINAPI say_run(void *p) {
         WaitForSingleObject(say_ev, INFINITE);
         for (;;) {
             EnterCriticalSection(&say_mu);
-            wchar_t *t = say_text; int gen = say_gen;
-            say_text = 0;
+            Line *l = say_line; int cut = say_cut;
+            if (l) say_line = l->next;
             LeaveCriticalSection(&say_mu);
-            if (!t) break;
-            if (v && *t && SUCCEEDED(ISpVoice_Speak(v, t, SPF_ASYNC | SPF_IS_XML | SPF_PURGEBEFORESPEAK, 0))) {
-                while (ISpVoice_WaitUntilDone(v, 60) == S_FALSE)
-                    if (gen != say_gen) { ISpVoice_Speak(v, L"", SPF_ASYNC | SPF_PURGEBEFORESPEAK, 0); break; }
+            if (!l) break;
+            if (v && *l->t && SUCCEEDED(ISpVoice_Speak(v, l->t, SPF_ASYNC | SPF_IS_XML, 0))) {
+                while (ISpVoice_WaitUntilDone(v, 30) == S_FALSE)
+                    if (cut != say_cut) { ISpVoice_Speak(v, L"", SPF_ASYNC | SPF_PURGEBEFORESPEAK, 0); break; }
             }
-            if (*t && gen == say_gen) emit("spoke\n");
-            free(t);
+            if (*l->t && cut == say_cut) { char h[32]; snprintf(h, sizeof h, "spoke %d\n", l->gen); emit(h); }
+            free(l);
         }
     }
     return 0;
@@ -615,9 +717,9 @@ static int nums(const char *p, int64_t n, int *v, int want, int64_t *used) {
     if (used) *used = i;
     return 1;
 }
-static void job(LPTHREAD_START_ROUTINE f, int id, const uint8_t *d, int64_t n) {
+static void job(LPTHREAD_START_ROUTINE f, int id, int flow, const uint8_t *d, int64_t n) {
     Job *j = malloc(sizeof *j);
-    j->id = id; j->n = (size_t)n; j->text = malloc((size_t)n + 1);
+    j->id = id; j->flow = flow; j->n = (size_t)n; j->text = malloc((size_t)n + 1);
     memcpy(j->text, d, (size_t)n); j->text[n] = 0;
     HANDLE t = CreateThread(0, 0, f, j, 0, 0);
     if (t) CloseHandle(t); else { free(j->text); free(j); }
@@ -707,17 +809,27 @@ void __wrap_jubo_write_file(const uint8_t *p8, int64_t n, const uint8_t *d, int6
     else if (is(p, n, "voicetype", &k)) PostMessageW(ask, WM_VOICETYPE, 0, 0);
     else if (is(p, n, "menu", &k)) { char *t = malloc((size_t)dn + 1); memcpy(t, d, (size_t)dn); t[dn] = 0; PostMessageW(win[0], WM_MENU, 0, (LPARAM)t); }
     else if (is(p, n, "tip", &k)) PostMessageW(win[0], WM_TIP, 0, (LPARAM)wide((const char *)d, dn));
-    else if (is(p, n, "http/", &k)) { if (nums(p + k, n - k, v, 1, 0)) job(http_run, v[0], d, dn); }
-    else if (is(p, n, "copilot/", &k)) { if (nums(p + k, n - k, v, 1, 0)) job(copilot_run, v[0], d, dn); }
+    else if (is(p, n, "http/", &k)) { if (nums(p + k, n - k, v, 1, 0)) job(http_run, v[0], 0, d, dn); }
+    else if (is(p, n, "flow/", &k)) { if (nums(p + k, n - k, v, 1, 0)) job(http_run, v[0], 1, d, dn); }
+    else if (is(p, n, "copilot/", &k)) { if (nums(p + k, n - k, v, 1, 0)) { cop_id = v[0]; job(copilot_run, v[0], 0, d, dn); } }
+    else if (is(p, n, "copilotoff", &k)) cop_id = 0;
+    else if (is(p, n, "install", &k)) copilot_install();
     else if (is(p, n, "login", &k)) copilot_login();
     else if (is(p, n, "mic", &k)) {
         LONG g = InterlockedIncrement(&mic_gen);
         mic_on = dn > 0 && d[0] == '1';
         if (mic_on) { HANDLE t = CreateThread(0, 0, mic_run, (void *)(intptr_t)g, 0, 0); if (t) CloseHandle(t); }
     }
-    else if (is(p, n, "say", &k)) {
+    else if (is(p, n, "say/", &k)) {
+        /* say/번호/0: 하던 말을 끊고 새로, say/번호/1: 이어서 */
+        if (!nums(p + k, n - k, v, 2, 0)) return;
+        wchar_t *w = wide((const char *)d, dn); size_t z = (wcslen(w) + 1) * sizeof *w;
+        Line *l = malloc(sizeof *l + z);
+        l->next = 0; l->gen = v[0]; memcpy(l->t, w, z); free(w);
         EnterCriticalSection(&say_mu);
-        free(say_text); say_text = wide((const char *)d, dn); say_gen++;
+        if (!v[1]) { while (say_line) { Line *x = say_line; say_line = x->next; free(x); } say_cut++; }
+        Line **e = &say_line; while (*e) e = &(*e)->next;
+        *e = l;
         LeaveCriticalSection(&say_mu);
         SetEvent(say_ev);
     }

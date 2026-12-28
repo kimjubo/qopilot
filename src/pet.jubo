@@ -1,6 +1,7 @@
 // 몸의 움직임: 무엇을 하는 중인지, 어디로 가는지, 그때의 자세.
 use m
 use draw
+use flat
 
 const IDLE = 0
 const WALK = 1
@@ -21,11 +22,13 @@ struct Pet {
     mode: i64, t: f64, left: f64,            // 하는 일, 시작한 지, 남은 시간
     goal: f64, face: f64,                    // 걸어갈 곳, 바라보는 방향(-1 왼쪽, 1 오른쪽, 0 앞)
     pose: draw.Pose, squash: f64, blink: f64, idle: f64, seed: u64, level: f64, base: f64,
+    flat: flat.Pose, side: f64,              // 누리용 납작한 자세, 마지막으로 걸어간 쪽
+    pace: f64, nap: f64,                     // 성격: 걸음 빠르기, 잠들 때까지 걸리는 시간
 }
 struct Room { l: f64, t: f64, r: f64, b: f64, cx: f64, cy: f64, ratio: f64, side: f64, free: bool, roam: bool }
 
 fn born(x: f64, y: f64, seed: u64) -> Pet {
-    return Pet { x: x, y: y, vx: 0.0, vy: 0.0, mode: FALL, t: 0.0, left: 0.0, goal: x, face: 0.0, pose: draw.rest(), squash: 0.0, blink: 2.0, idle: 0.0, seed: seed, level: 0.0, base: y }
+    return Pet { x: x, y: y, vx: 0.0, vy: 0.0, mode: FALL, t: 0.0, left: 0.0, goal: x, face: 0.0, pose: draw.rest(), squash: 0.0, blink: 2.0, idle: 0.0, seed: seed, level: 0.0, base: y, flat: flat.rest(), side: 1.0, pace: 1.0, nap: 240.0 }
 }
 fn luck(mut p: Pet) -> f64 {
     p.seed = p.seed *% 6364136223846793005 +% 1442695040888963407
@@ -74,7 +77,7 @@ fn step(mut p: Pet, w: Room, dt: f64) {
         }
     } else if p.mode == WALK {
         let gap = p.goal - p.x
-        let pace = 62.0 * w.ratio * dt
+        let pace = 62.0 * p.pace * w.ratio * dt
         if abs(gap) <= pace || p.left < 0.0 { p.x = p.goal; rest_a_bit(mut p) }
         else if gap > 0.0 { p.x += pace; p.face = 1.0 }
         else { p.x -= pace; p.face = -1.0 }
@@ -88,7 +91,7 @@ fn step(mut p: Pet, w: Room, dt: f64) {
     }
     if (p.mode == DANCE || p.mode == DIZZY || p.mode == HAPPY || p.mode == WAVE) && p.left < 0.0 { set(mut p, IDLE, 2.0) }
     if p.mode == IDLE && p.left < 0.0 {
-        if p.idle > 240.0 { set(mut p, SLEEP, 0.0) }
+        if p.idle > p.nap { set(mut p, SLEEP, 0.0) }
         else if w.roam && luck(mut p) < 0.7 {
             // 가까운 곳으로 어슬렁거린다.
             let far = (80.0 + luck(mut p) * 420.0) * w.ratio
@@ -101,6 +104,7 @@ fn step(mut p: Pet, w: Room, dt: f64) {
         } else { rest_a_bit(mut p) }
     }
     _pose(mut p, w, dt)
+    _pose_flat(mut p, w, dt)
 }
 
 fn _go(a: f64, b: f64, k: f64) -> f64 { return a + (b - a) * k }
@@ -124,7 +128,7 @@ fn _pose(mut p: Pet, w: Room, dt: f64) {
     q.yaw = q.look_x * 0.10
     var quick = 10.0
     if p.mode == WALK {
-        let s = sin(t * 11.0)
+        let s = sin(t * 11.0 * sqrt(p.pace))
         q.yaw = p.face * 0.95
         q.head.y = p.face * -0.22
         q.head.x = 0.0
@@ -133,7 +137,7 @@ fn _pose(mut p: Pet, w: Room, dt: f64) {
         q.arm_l.x = s * -0.55
         q.arm_r.x = s * 0.55
         q.roll = s * 0.035
-        q.tall = 1.0 + abs(cos(t * 11.0)) * 0.035
+        q.tall = 1.0 + abs(cos(t * 11.0 * sqrt(p.pace))) * 0.035
         q.tail.y = s * 0.16
         q.look_x = p.face * 0.4
         quick = 16.0
@@ -251,6 +255,136 @@ fn _pose(mut p: Pet, w: Room, dt: f64) {
         tail: m.mix(o.tail, q.tail, k), blink: min(q.blink, 1.0), eyes: q.eyes, mouth: _go(o.mouth, q.mouth, k),
         look_x: _go(o.look_x, q.look_x, k), look_y: _go(o.look_y, q.look_y, k), shadow: _go(o.shadow, q.shadow, k),
     }
+}
+// 누리의 자세. 원본 그림의 세 자세(기본, 손 흔들기, 휴대폰)를 바탕으로 한다.
+fn _pose_flat(mut p: Pet, w: Room, dt: f64) {
+    var q = flat.rest()
+    let t = p.t
+    let now = clock()
+    if p.face != 0.0 { p.side = p.face }
+    q.flip = p.side
+    q.tall = 1.0 + sin(now * 2.4) * 0.010
+    q.arm_l = sin(now * 2.4) * 0.04
+    q.arm_r = sin(now * 2.4 + 0.6) * 0.05
+    // 그림이 뒤집혀 있으면 보는 방향도 뒤집는다.
+    q.look_x = m.clamp((w.cx - p.x) / (420.0 * w.ratio), -1.0, 1.0) * p.side
+    q.look_y = m.clamp((p.y - w.side * 0.6 - w.cy) / (420.0 * w.ratio), -1.0, 1.0)
+    var quick = 10.0
+    if p.mode == WALK {
+        let s = sin(t * 10.0)
+        q.foot_l = max(0.0, s) * 20.0
+        q.foot_r = max(0.0, 0.0 - s) * 20.0
+        q.stride = cos(t * 10.0) * -13.0
+        q.lean = 0.05 + s * 0.035
+        q.tall = 1.0 + abs(s) * 0.025
+        q.arm_l = s * 0.30
+        q.arm_r = s * -0.25 - 0.2
+        q.look_x = 0.9
+        q.look_y = 0.0
+        quick = 18.0
+    } else if p.mode == HELD {
+        let s = sin(t * 7.0)
+        q.lean = m.clamp(p.vx * 0.00035 / w.ratio, -0.5, 0.5) + s * 0.05
+        q.tall = 1.06
+        q.arm_l = 1.1 + s * 0.15
+        q.arm_r = 1.0 - s * 0.12
+        q.foot_l = s * 9.0
+        q.foot_r = s * -9.0
+        q.eyes = flat.EYE_WIDE
+        q.mouth = 0.45
+        q.shadow = 0.0
+    } else if p.mode == FALL {
+        q.arm_l = 1.35
+        q.arm_r = 1.1
+        q.tall = 1.08
+        q.eyes = flat.EYE_WIDE
+        q.mouth = 0.9
+        q.shadow = 0.0
+        quick = 18.0
+    } else if p.mode == HOP {
+        q.arm_l = 1.2
+        q.arm_r = 1.0
+        q.eyes = flat.EYE_HAPPY
+        q.mouth = 1.0
+        q.shadow = 0.0
+        if p.vy < 0.0 { q.tall = 1.09 }
+        quick = 20.0
+    } else if p.mode == HEAR {
+        // 손을 귀 옆에 대고 듣는다. 목소리가 크면 표시가 커진다.
+        q.lean = 0.07
+        q.arm_r = 0.95
+        q.look_x = 0.5
+        q.look_y = 0.2
+        q.mark = 0.25 + p.level * 0.85
+    } else if p.mode == THINK {
+        // 휴대폰으로 찾아본다.
+        q.phone = 1.0
+        q.look_x = 0.8 + sin(t * 2.2) * 0.2
+        q.look_y = -0.7
+        q.lean = sin(t * 1.6) * 0.03
+        quick = 14.0
+    } else if p.mode == TALK {
+        q.mouth = max(0.0, 0.42 + 0.42 * sin(t * 15.0) + 0.25 * sin(t * 9.3))
+        q.lean = sin(t * 2.6) * 0.03
+        q.arm_l = 0.2 + sin(t * 3.1) * 0.25
+        q.arm_r = 0.05 + sin(t * 2.3 + 1.0) * 0.28
+        q.look_x = 0.0
+        q.look_y = 0.0
+        quick = 22.0
+    } else if p.mode == SLEEP {
+        q.eyes = flat.EYE_SHUT
+        q.lean = 0.06
+        q.tall = 0.93 + sin(t * 1.4) * 0.018
+        q.arm_r = -0.45
+        q.look_x = 0.0
+        q.look_y = -0.7
+        q.mouth = 0.11 + 0.05 * sin(t * 1.4)
+        quick = 3.0
+    } else if p.mode == DANCE {
+        let s = sin(t * 8.0)
+        q.lean = s * 0.13
+        q.arm_l = 0.7 + s * 0.6
+        q.arm_r = 0.75 - s * 0.35
+        q.foot_l = max(0.0, s) * 26.0
+        q.foot_r = max(0.0, 0.0 - s) * 26.0
+        q.tall = 1.0 + abs(cos(t * 8.0)) * 0.05
+        q.eyes = flat.EYE_HAPPY
+        q.mouth = 0.9
+        q.look_x = 0.0
+        q.look_y = 0.0
+        quick = 20.0
+    } else if p.mode == DIZZY {
+        q.eyes = flat.EYE_DIZZY
+        q.lean = sin(t * 5.0) * 0.12
+        q.mouth = 0.35
+        q.look_x = 0.0
+        q.look_y = 0.0
+    } else if p.mode == HAPPY || p.mode == WAVE {
+        q.eyes = flat.EYE_HAPPY
+        q.mouth = 1.0
+        q.arm_r = 0.95 + sin(t * 11.0) * 0.16
+        q.arm_l = 0.25
+        q.mark = 1.0
+        q.lean = sin(t * 5.5) * 0.03
+        q.look_x = 0.0
+        q.look_y = 0.0
+        quick = 18.0
+    }
+    if p.blink < 0.0 { q.blink = min(abs(p.blink + 0.07) / 0.07, 1.0) }
+    let k = 1.0 - exp(0.0 - quick * dt)
+    let turn = 1.0 - exp(-14.0 * dt)
+    let o = p.flat
+    p.flat = flat.Pose {
+        flip: _go(o.flip, q.flip, turn), lean: _go(o.lean, q.lean, k), tall: _go(o.tall, q.tall, k), arm_l: _go(o.arm_l, q.arm_l, k), arm_r: _go(o.arm_r, q.arm_r, k),
+        foot_l: _go(o.foot_l, q.foot_l, k), foot_r: _go(o.foot_r, q.foot_r, k), stride: _go(o.stride, q.stride, k),
+        look_x: _go(o.look_x, q.look_x, k), look_y: _go(o.look_y, q.look_y, k), blink: q.blink, eyes: q.eyes, mouth: _go(o.mouth, q.mouth, k),
+        shadow: _go(o.shadow, q.shadow, k), phone: _go(o.phone, q.phone, k), mark: _go(o.mark, q.mark, k),
+    }
+}
+fn shown_flat(p: Pet) -> flat.Pose {
+    var q = p.flat
+    q.tall = max(0.72, q.tall - p.squash * 0.8)
+    return q
 }
 // 그릴 때 쓰는 자세: 착지 눌림을 더한다.
 fn shown(p: Pet) -> draw.Pose {

@@ -1,23 +1,31 @@
-// Qopilot: 바탕화면에 사는 다섯 친구. 여기서 사건을 받아 몸, 말풍선, 대화를 잇는다.
+// Qopilot: 바탕화면에 사는 여섯 친구. 여기서 사건을 받아 몸, 말풍선, 대화를 잇는다.
 use m
 use animals
 use draw
+use nuri
+use flat
 use pet
 use bubble
 use sound
 use chat
+use soul
 use json
 
+const NURI = 5       // 0~4는 동물
 const TEXT = 1       // 글로 물음
 const VOICE = 2      // 말로 물음(제미나이가 바로 답함)
 const DICTATE = 3    // 받아쓰기만(답은 코파일럿이 함)
 
 struct App {
-    who: i64, body: animals.Animal, mesh: draw.Mesh, art: draw.Canvas, pet: pet.Pet, room: pet.Room,
-    ai: i64, size: i64, speak: bool, follow: bool, roam: bool, hidden: bool, key: str, model: str, base: str,
+    who: i64, name: str, kind: str, line: m.V3, soul: soul.Soul, chatty: bool, mumble_at: f64,
+    body: animals.Animal, mesh: draw.Mesh, art: draw.Canvas, paper: flat.Canvas, shape: [[f64]],   // body, mesh, art는 동물(입체), paper, shape는 누리(납작)
+    pet: pet.Pet, room: pet.Room,
+    ai: i64, size: i64, speak: bool, follow: bool, roam: bool, hidden: bool, key: str, base: str,
     bub: [bubble.Bubble], bub_text: str, bub_act: str, bub_until: f64, bub_buf: str, bub_x: i64, bub_y: i64, bub_new: bool,
     ask: bool, ask_key: bool, ask_at: f64,
-    down: bool, drag: bool, sx: f64, sy: f64, gx: f64, gy: f64, mx: f64, my: f64, mt: f64, turns: i64, way: f64,
+    down: bool, down_at: f64, drag: bool, sx: f64, sy: f64, gx: f64, gy: f64, mx: f64, my: f64, mt: f64, turns: i64, way: f64,
+    raw: str, flow: str, said: i64, flowing: bool, says: i64, spoke: i64, later: str,   // 흘러오는 답과 읽은 데까지
+    detour: bool, step: i64, first_voice: i64, first_text: i64, held_mic: bool, t_send: f64, t_first: f64, t_part: f64, t_ask: f64, tick: i64, speed: str,
     job: i64, waiting: bool, why: i64, sent: str, question: str, held: str,
     log: [chat.Turn], answer: str, spoken: bool, by_voice: bool,
     hearing: bool, ear: sound.Ear, full: bool, quit: bool,
@@ -47,7 +55,7 @@ fn pick(c: Map<str, str>, name: str, other: i64, top: i64) -> i64 {
 }
 fn bit(b: bool) -> i64 { if b { return 1 }; return 0 }
 fn save_config(a: App) {
-    write_file("qo:file/config.txt", "who={a.who}\nai={a.ai}\nsize={a.size}\nspeak={bit(a.speak)}\nfollow={bit(a.follow)}\nroam={bit(a.roam)}\n")
+    write_file("qo:file/config.txt", "who={a.who}\nai={a.ai}\nsize={a.size}\nspeak={bit(a.speak)}\nfollow={bit(a.follow)}\nroam={bit(a.roam)}\nchatty={bit(a.chatty)}\n")
 }
 
 fn split(s: str, by: u8) -> [str] {
@@ -94,7 +102,7 @@ fn show_box(mut a: App) {
     let tip = m.clamp(a.pet.x - x as f64, 26.0 * r.ratio, w as f64 - 26.0 * r.ratio) as i64
     if a.bub_new || tip != a.bub[0].tip {
         a.bub[0].tip = tip
-        bubble.paint(a.bub[0], a.body.line, mut a.bub_buf)
+        bubble.paint(a.bub[0], a.line, mut a.bub_buf)
         write_file("qo:frame/1/{x}/{y}/{w}/{h}", a.bub_buf)
         a.bub_new = false
     } else if x != a.bub_x || y != a.bub_y { write_file("qo:move/1/{x}/{y}", "") }
@@ -105,14 +113,21 @@ fn show_box(mut a: App) {
 // ---- 몸 ----
 fn free_to_move(a: App) -> bool { return a.pet.mode != pet.HELD && a.pet.mode != pet.FALL && a.pet.mode != pet.HOP }
 fn act(mut a: App, mode: i64, left: f64) { if free_to_move(a) { pet.set(mut a.pet, mode, left) } }
+fn label(mut a: App) {
+    if a.who == NURI { a.name = "누리"; a.kind = "초록 친구"; a.line = m.rgb(flat.NAVY) }
+    else { a.name = clone(a.body.name); a.kind = clone(a.body.kind); a.line = a.body.line }
+    a.soul = soul.make(a.who)
+    a.pet.pace = a.soul.pace
+    a.pet.nap = a.soul.nap
+}
 fn become(mut a: App, who: i64) {
     a.who = who
-    a.body = animals.make(who)
-    a.mesh = draw.build(a.body)
+    if who < NURI { a.body = animals.make(who); a.mesh = draw.build(a.body) }
+    label(mut a)
     a.pet.squash = 0.3
     save_config(a)
-    say_box(mut a, "안녕! 난 {a.body.kind} {a.body.name}.", "", 3.5)
-    write_file("qo:tip", "Qopilot - {a.body.name}")
+    say_box(mut a, clone(a.soul.hello), "", 4.5)
+    write_file("qo:tip", "Qopilot - {a.name}")
     act(mut a, pet.WAVE, 2.0)
 }
 fn come(mut a: App) {
@@ -124,46 +139,200 @@ fn come(mut a: App) {
 }
 
 // ---- 말하기 ----
-fn hush(mut a: App) { if a.spoken { a.spoken = false; write_file("qo:say", "") } }
+fn hush(mut a: App) {
+    a.flowing = false
+    a.later = ""
+    if a.spoken { a.spoken = false; a.says += 1; write_file("qo:say/{a.says}/0", "") }
+}
 fn xml(s: str) -> str {
     var o = ""
     for b in s { if b == '<' || b == '>' || b == '&' { o += " " } else { push(mut o, b) } }
     return o
 }
+// more가 false면 하던 말을 끊고 새로, true면 이어서 읽는다.
+fn voice(mut a: App, text: str, more: bool) {
+    if !a.speak || len(chat.trim(text)) == 0 { return }
+    a.says += 1
+    var add = 0
+    if more { add = 1 }
+    write_file("qo:say/{a.says}/{add}", "<lang langid=\"412\"><rate speed=\"{a.soul.rate}\"><pitch middle=\"{a.soul.pitch}\">" + xml(text) + "</pitch></rate></lang>")
+    a.spoken = true
+}
 fn talk(mut a: App, text: str) {
     hush(mut a)
+    talk_on(mut a, text, 0, true)
+}
+// 답을 말한다. from은 이미 읽은 데까지, last면 더 올 것이 없다.
+fn talk_on(mut a: App, text: str, from: i64, last: bool) {
     say_box(mut a, text, "", read_time(text))
-    let least = min(chat.letters(text) as f64 * 0.07, 7.0)
-    var hold = least
-    if a.speak {
-        let pitch = [4, 2, 6, 0, 7]
-        write_file("qo:say", "<lang langid=\"412\"><rate speed=\"1\"><pitch middle=\"{pitch[a.who]}\">" + xml(chat.cut(text, 1500)) + "</pitch></rate></lang>")
-        a.spoken = true
-        hold = 90.0
-        a.bub_until = clock() + 100.0
-    }
-    act(mut a, pet.TALK, hold)
+    // 소리로는 앞쪽 1500바이트쯤만 읽는다.
+    let to = min(len(text), len(chat.cut(text, 1500)))
+    if from < 1500 && to > from { voice(mut a, substr(text, from, to), from > 0) }
+    a.said = len(text)
+    var hold = min(chat.letters(text) as f64 * 0.07, 7.0)
+    if a.spoken || !last { hold = 90.0; a.bub_until = clock() + 100.0 }
+    if a.pet.mode == pet.TALK { a.pet.left = hold } else { act(mut a, pet.TALK, hold) }
 }
 fn talk_done(mut a: App) {
     a.spoken = false
     a.bub_until = clock() + read_time(a.bub_text) * 0.6
     if a.pet.mode == pet.TALK { pet.set(mut a.pet, pet.IDLE, 3.0) }
+    // 말하는 동안 미뤄 둔 몸짓
+    let g = clone(a.later)
+    a.later = ""
+    gesture(mut a, g)
     if a.by_voice && a.follow && !a.hearing && !a.waiting { listen(mut a) }
 }
 
 // ---- 대화 ----
 fn start_wait(mut a: App) {
     a.waiting = true
+    a.t_ask = clock()
+    a.tick = 0
     act(mut a, pet.THINK, 0.0)
-    say_box(mut a, "생각 중...", "", 130.0)
+    say_box(mut a, clone(a.soul.think), "", 130.0)
+}
+// 기다리는 동안: 오래 걸리면 초를 보여 주고, 답이 없으면 다른 길로 간다. 끝없이 '생각 중'에 머물지 않는다.
+fn watch(mut a: App, now: f64) {
+    if !a.waiting { return }
+    let took = now - a.t_send
+    let copilot = a.ai == chat.GITHUB && a.why == TEXT && !a.detour
+    if a.t_first > 0.0 {
+        if now - a.t_part < 20.0 { return }
+        // 오다가 끊겼다. 온 데까지로 끝낸다.
+        give_up(mut a, "답이 오다가 끊겼어. 다시 물어봐 줘.", "")
+        return
+    }
+    if copilot {
+        if took > 30.0 {
+            speed_log(mut a, 0)
+            write_file("qo:copilotoff", "")
+            if len(a.key) == 0 { give_up(mut a, "코파일럿이 30초째 답이 없어. 로그인이 안 됐을 수 있어. 나를 누르면 로그인 창을 열게.", "login"); return }
+            // 제미나이 키가 있으면 이번 질문만 제미나이로.
+            a.detour = true
+            let q = clone(a.question)
+            a.sent = chat.gemini_body(persona(a), a.log, q, "", false)
+            ask_model(mut a)
+            return
+        }
+    } else {
+        var limit = 8.0
+        if a.why != TEXT { limit = 6.0 }
+        let more = len(chat.model(a.why != TEXT, a.step + 1)) > 0
+        if !more { limit = 20.0 }
+        if took > limit {
+            speed_log(mut a, 0)
+            if !more { give_up(mut a, "제미나이가 답이 없어. 인터넷 연결을 보고 다시 물어봐 줘.", ""); return }
+            a.step += 1
+            a.t_send = now
+            send_gemini(mut a)
+            return
+        }
+    }
+    let s = (now - a.t_ask) as i64
+    if s >= 4 && s != a.tick {
+        a.tick = s
+        let line = clone(a.soul.think)
+        say_box(mut a, "{line} {s}초", "", 130.0)
+    }
+}
+fn give_up(mut a: App, why: str, press: str) {
+    a.job += 1
+    a.waiting = false
+    if a.pet.mode == pet.THINK { pet.set(mut a.pet, pet.IDLE, 2.0) }
+    if a.flowing {
+        a.flowing = false
+        if !a.spoken || a.spoke == a.says { talk_done(mut a) }
+        return
+    }
+    say_box(mut a, why, press, 20.0)
+}
+fn host_url(a: App) -> str { if len(a.base) > 0 { return clone(a.base) }; return "https://generativelanguage.googleapis.com" }
+fn first_step(a: App) -> i64 { if a.why == TEXT { return a.first_text }; return a.first_voice }
+fn ask_model(mut a: App) {
+    a.step = first_step(a)
+    a.t_send = clock()
+    send_gemini(mut a)
 }
 fn send_gemini(mut a: App) {
     a.job += 1
-    var at = "https://generativelanguage.googleapis.com"
-    if len(a.base) > 0 { at = clone(a.base) }
-    write_file("qo:http/{a.job}", "POST {at}/v1beta/models/{a.model}:generateContent\nContent-Type: application/json\nx-goog-api-key: {a.key}\n\n" + a.sent)
+    a.raw = ""
+    a.flow = ""
+    a.said = 0
+    a.t_first = 0.0
+    a.flowing = false
+    let name = chat.model(a.why != TEXT, a.step)
+    var body = clone(a.sent)
+    if len(chat.model(a.why != TEXT, a.step + 1)) == 0 { body = chat.replace_one(body, "\"thinkingLevel\":\"MINIMAL\"", "\"thinkingLevel\":\"LOW\"") }
+    let at = host_url(a)
+    write_file("qo:flow/{a.job}", "POST {at}/v1beta/models/{name}:streamGenerateContent?alt=sse\nContent-Type: application/json\nx-goog-api-key: {a.key}\n\n" + body)
 }
-fn persona(a: App) -> str { return chat.persona(a.body.name, a.body.kind, now_text()) }
+// 답이 오는 대로: 명령이면 바로 하고, 첫 문장이 끝나면 바로 말하기 시작한다.
+fn on_part(mut a: App, id: i64, bit: str) {
+    if !a.waiting || id != a.job { return }
+    a.t_part = clock()
+    if a.t_first == 0.0 { a.t_first = a.t_part }
+    if a.ai == chat.GITHUB && a.why == TEXT && !a.detour { a.flow += bit; speak_on(mut a, chat.tidy(a.flow)); return }
+    var raw = clone(a.raw)
+    var text = clone(a.flow)
+    chat.flow(mut raw, mut text, bit)
+    a.raw = raw
+    let news = len(text) != len(a.flow)
+    a.flow = text
+    if !news || a.why == DICTATE { return }
+    if a.why == VOICE && !a.flowing {
+        match json.get_open(a.flow, "heard") {
+            None => return
+            Some(h) => {
+                if !h.done || len(chat.trim(h.text)) == 0 { return }
+                let c = chat.command(h.text)
+                if len(c) > 0 {
+                    a.waiting = false
+                    speed_log(mut a, 200)
+                    if a.pet.mode == pet.THINK { pet.set(mut a.pet, pet.IDLE, 2.0) }
+                    let k = obey(mut a, c)
+                    assert(k)
+                    return
+                }
+            }
+        }
+    }
+    match json.get_open(a.flow, "reply") {
+        None => return
+        Some(o) => speak_on(mut a, chat.tidy(o.text))
+    }
+}
+// t는 지금까지 온 답. 새로 끝난 문장까지 말한다.
+fn speak_on(mut a: App, t: str) {
+    let to = chat.sentence_end(t, a.said)
+    if to <= a.said { return }
+    let from = a.said
+    if !a.flowing { hush(mut a); a.flowing = true; if a.pet.mode == pet.THINK { pet.set(mut a.pet, pet.IDLE, 2.0) } }
+    talk_on(mut a, substr(t, 0, to), from, false)
+}
+// 답이 다 왔다: 남은 말을 마저 한다.
+fn talk_rest(mut a: App, it: str) {
+    if !a.flowing { talk(mut a, it); return }
+    a.flowing = false
+    let from = min(a.said, len(it))
+    let had = a.says
+    talk_on(mut a, it, from, true)
+    // 이미 다 읽었으면 여기서 끝낸다.
+    if a.spoken && a.says == had && a.spoke == a.says { talk_done(mut a) }
+}
+// 늦을 때 어디서 늦는지 보려는 기록. 말한 내용은 안 남긴다.
+fn speed_log(mut a: App, status: i64) {
+    let now = clock()
+    var first = now
+    if a.t_first > 0.0 { first = a.t_first }
+    var name = chat.model(a.why != TEXT, a.step)
+    if a.ai == chat.GITHUB && a.why == TEXT && !a.detour { name = "copilot" }
+    let kind = ["", "글", "말", "받아쓰기"]
+    let line = "{kind[a.why]} {name} 상태 {status} 첫 응답 {((first - a.t_send) * 1000.0) as i64}ms 끝 {((now - a.t_send) * 1000.0) as i64}ms\n"
+    a.speed = line + chat.cut(a.speed, 3000)
+    write_file("qo:file/speed.txt", a.speed)
+}
+fn persona(a: App) -> str { return chat.persona(a.name, a.kind, a.soul.tone, now_text()) }
 fn need_key(mut a: App) {
     say_box(mut a, "제미나이 키가 필요해. 나를 누르면 발급 페이지를 열고 입력칸을 띄울게. 구글 계정만 있으면 돼.", "key", 40.0)
     act(mut a, pet.WAVE, 2.0)
@@ -171,6 +340,7 @@ fn need_key(mut a: App) {
 fn question(mut a: App, text: str) {
     hush(mut a)
     a.question = clone(text)
+    a.detour = false
     if a.ai == chat.MICROSOFT {
         write_file("qo:open", chat.web_url(text))
         say_box(mut a, "코파일럿 창에 물어봤어. 답은 그 창에 나와.", "", 6.0)
@@ -180,6 +350,10 @@ fn question(mut a: App, text: str) {
     if a.ai == chat.GITHUB {
         a.job += 1
         a.why = TEXT
+        a.flow = ""
+        a.said = 0
+        a.t_first = 0.0
+        a.t_send = clock()
         write_file("qo:copilot/{a.job}", chat.copilot_body(persona(a), a.log, text))
         start_wait(mut a)
         return
@@ -187,7 +361,7 @@ fn question(mut a: App, text: str) {
     if len(a.key) == 0 { a.held = clone(text); need_key(mut a); return }
     a.why = TEXT
     a.sent = chat.gemini_body(persona(a), a.log, text, "", false)
-    send_gemini(mut a)
+    ask_model(mut a)
     start_wait(mut a)
 }
 fn remember(mut a: App, me: str, it: str) {
@@ -207,16 +381,30 @@ fn heard(mut a: App, text: str) {
 }
 fn on_http(mut a: App, id: i64, status: i64, body: str) {
     if !a.waiting || id != a.job { return }
-    if status == 404 && a.model != "gemini-3.8-flash" {
-        // 별명이 사라졌을 때를 위한 예비 모델
-        a.model = "gemini-3.8-flash"
+    // 모델이 없거나 바쁘면 다음 모델로. 키가 틀린 것은 바꿔도 소용없다.
+    let refused = status == 404 || status == 400 && !chat.has_text(body, "API key")
+    if (refused || status == 429 || status >= 500) && len(chat.model(a.why != TEXT, a.step + 1)) > 0 {
+        speed_log(mut a, status)
+        a.step += 1
+        if refused { if a.why == TEXT { a.first_text = a.step } else { a.first_voice = a.step } }
         send_gemini(mut a)
         return
     }
     a.waiting = false
+    speed_log(mut a, status)
     if a.pet.mode == pet.THINK { pet.set(mut a.pet, pet.IDLE, 2.0) }
+    // 마지막 줄에 줄바꿈이 없어도 읽는다.
+    var raw = clone(a.raw)
+    var text = clone(a.flow)
+    chat.flow(mut raw, mut text, "\n")
     var got: Option<chat.Reply> = Option.None
-    if status == 200 { got = chat.gemini_reply(body) }
+    if status == 200 { got = chat.gemini_reply(text) }
+    if !is_some(got) && a.flowing {
+        // 말하는 도중에 끊겼으면 거기까지로 끝낸다.
+        a.flowing = false
+        if !a.spoken || a.spoke == a.says { talk_done(mut a) }
+        return
+    }
     match got {
         None => {
             let e = chat.gemini_error(status, body)
@@ -225,7 +413,7 @@ fn on_http(mut a: App, id: i64, status: i64, body: str) {
             say_box(mut a, e, press, 15.0)
         }
         Some(r) => {
-            if a.why != TEXT && len(r.heard) == 0 { say_box(mut a, "잘 못 들었어. 다시 말해 줘.", "", 5.0); return }
+            if a.why != TEXT && len(r.heard) == 0 { say_box(mut a, clone(a.soul.lost), "", 5.0); return }
             if a.why == DICTATE { heard(mut a, r.heard); return }
             if a.why == VOICE && obey(mut a, chat.command(r.heard)) { return }
             var me = clone(a.question)
@@ -233,8 +421,8 @@ fn on_http(mut a: App, id: i64, status: i64, body: str) {
             var it = clone(r.text)
             if len(it) == 0 { it = "응." }
             remember(mut a, me, it)
-            gesture(mut a, r.act)
-            talk(mut a, it)
+            talk_rest(mut a, it)
+            a.later = clone(r.act)
         }
     }
 }
@@ -242,17 +430,20 @@ fn on_copilot(mut a: App, id: i64, code: i64, out: str) {
     if id != 0 && (!a.waiting || id != a.job) { return }
     a.waiting = false
     if a.pet.mode == pet.THINK { pet.set(mut a.pet, pet.IDLE, 2.0) }
+    if id != 0 { speed_log(mut a, code) }
     let text = chat.tidy(out)
     if code != 0 || len(text) == 0 {
+        a.flowing = false
         let e = chat.copilot_error(code, out)
         var press = ""
         if chat.has_text(e, "로그인 창") { press = "login" }
+        if code == -1 || chat.has_text(e, "새 판") { press = "install" }
         say_box(mut a, e, press, 25.0)
         return
     }
     let q = clone(a.question)
     remember(mut a, q, text)
-    talk(mut a, text)
+    talk_rest(mut a, text)
 }
 fn gesture(mut a: App, name: str) {
     if name == "jump" { pet.hop(mut a.pet, a.room.ratio) }
@@ -264,12 +455,12 @@ fn gesture(mut a: App, name: str) {
 // 알아들은 명령이면 하고 true.
 fn obey(mut a: App, c: str) -> bool {
     if len(c) == 0 { return false }
-    if c == "jump" { say_box(mut a, "폴짝!", "", 2.0) }
-    if c == "dance" { say_box(mut a, "둠칫 둠칫", "", 4.0) }
-    if c == "wave" { say_box(mut a, "안녕! 나 {a.body.name}. 뭐 도와줄까?", "", 4.0) }
-    if c == "sleep" { say_box(mut a, "잘게... Zzz", "", 3.0) }
-    if c == "come" { say_box(mut a, "갈게!", "", 2.0) }
-    if c == "wake" { say_box(mut a, "일어났어!", "", 2.0); act(mut a, pet.HAPPY, 1.5) }
+    if c == "jump" { say_box(mut a, clone(a.soul.jump), "", 2.5) }
+    if c == "dance" { say_box(mut a, clone(a.soul.dance), "", 4.0) }
+    if c == "wave" { say_box(mut a, clone(a.soul.hello), "", 4.0) }
+    if c == "sleep" { say_box(mut a, clone(a.soul.sleep), "", 3.0) }
+    if c == "come" { say_box(mut a, clone(a.soul.come), "", 2.5) }
+    if c == "wake" { say_box(mut a, clone(a.soul.wake), "", 2.5); act(mut a, pet.HAPPY, 1.5) }
     if c == "time" { say_box(mut a, now_text() + "이야.", "", 6.0) }
     if c == "hide" { hide(mut a) }
     if c == "stop" { hush(mut a); shut_box(mut a); act(mut a, pet.IDLE, 3.0) }
@@ -284,8 +475,19 @@ fn choose_ai(mut a: App, i: i64) {
     a.ai = i
     save_config(a)
     if i == chat.GEMINI { if len(a.key) == 0 { need_key(mut a) } else { say_box(mut a, "이제 제미나이로 답할게.", "", 4.0) } }
-    if i == chat.GITHUB { say_box(mut a, "이제 깃허브 코파일럿으로 답할게. 코파일럿 CLI 설치와 로그인이 필요해.", "", 8.0) }
+    if i == chat.GITHUB { say_box(mut a, "이제 깃허브 코파일럿으로 답할게. 터미널용 코파일럿(CLI)과 로그인이 필요한데, 없으면 물어볼 때 도와줄게.", "", 8.0) }
     if i == chat.MICROSOFT { say_box(mut a, "이제 물어보면 마이크로소프트 코파일럿 창을 열게.", "", 6.0) }
+}
+
+// 아무 일도 없을 때 몇 분에 한 번 소리 없이 한마디.
+fn mumble(mut a: App, now: f64) {
+    if now < a.mumble_at { return }
+    let r = pet.luck(mut a.pet)
+    a.mumble_at = now + 240.0 + r * 300.0
+    if !a.chatty || a.ask || a.down || a.hearing || a.waiting || len(a.bub) > 0 { return }
+    if a.pet.mode != pet.IDLE && a.pet.mode != pet.WALK { return }
+    let k = pet.luck(mut a.pet)
+    say_box(mut a, soul.any(a.soul.mumble, k), "", 5.0)
 }
 
 // ---- 듣기 ----
@@ -304,7 +506,10 @@ fn listen(mut a: App) {
     a.hearing = true
     write_file("qo:mic", "1")
     act(mut a, pet.HEAR, 0.0)
-    say_box(mut a, "듣고 있어. 말해 봐.", "", 60.0)
+    // 말하는 동안 미리 연결해 둔다. 키는 안 보낸다.
+    let at = host_url(a)
+    write_file("qo:http/0", "GET {at}/\n\n")
+    say_box(mut a, clone(a.soul.hear), "", 60.0)
 }
 fn mic_off(mut a: App) {
     a.hearing = false
@@ -319,7 +524,7 @@ fn send_voice(mut a: App) {
     a.why = VOICE
     if a.ai != chat.GEMINI { a.why = DICTATE }
     a.sent = chat.gemini_body(persona(a), a.log, "", wave, a.why == DICTATE)
-    send_gemini(mut a)
+    ask_model(mut a)
     start_wait(mut a)
 }
 fn on_pcm(mut a: App, bit: str) {
@@ -329,7 +534,7 @@ fn on_pcm(mut a: App, bit: str) {
     match r {
         More => return
         Done => send_voice(mut a)
-        Nothing => { a.by_voice = false; mic_off(mut a); say_box(mut a, "아무 말도 안 들렸어.", "", 4.0) }
+        Nothing => { a.by_voice = false; mic_off(mut a); say_box(mut a, clone(a.soul.lost), "", 4.0) }
     }
 }
 
@@ -338,7 +543,7 @@ fn open_ask(mut a: App, secret: bool) {
     a.ask = true
     a.ask_key = secret
     a.ask_at = clock()
-    var hint = "{a.body.name}에게 말하기"
+    var hint = "{a.name}에게 말하기"
     if secret { hint = "제미나이 API 키 붙여넣기" }
     let y = (a.pet.y - a.room.side * 0.87 - 50.0 * a.room.ratio) as i64
     write_file("qo:ask/{a.pet.x as i64}/{y}/{bit(secret)}", hint)
@@ -379,25 +584,25 @@ fn hide(mut a: App) {
 }
 fn tick(b: bool) -> str { if b { return "c" }; return "" }
 fn menu(mut a: App) {
-    var s = "1||말로 대화하기\tCtrl+Alt+Q\n2||글로 대화하기\n"
+    var s = "1||말로 대화하기 (1초 꾹)\tCtrl+Alt+Q\n2||글로 대화하기\n"
     var no = ""
     if len(a.answer) == 0 { no = "x" }
     s += "3|{no}|마지막 답 다시 보기\n4|{no}|마지막 답 복사\n|-|\n|>|친구 바꾸기\n"
-    for i, n in ["다람쥐 토리", "여우 노을", "고슴도치 뾰미", "부엉이 별부", "토끼 모찌"] { s += "{10 + i}|{tick(i == a.who)}|{n}\n" }
+    for i, n in ["다람쥐 토리", "여우 노을", "고슴도치 뾰미", "부엉이 별부", "토끼 모찌", "초록 친구 누리"] { s += "{10 + i}|{tick(i == a.who)}|{n}\n" }
     s += "|<|\n|>|AI 고르기\n"
     for i, n in ["제미나이", "깃허브 코파일럿 (여기서 답함)", "마이크로소프트 코파일럿 (창을 엶)"] { s += "{20 + i}|{tick(i == a.ai)}|{n}\n" }
     s += "|<|\n|>|같이 놀기\n30||점프\n31||춤추기\n32||이리 와\n33||잠자기\n|<|\n|>|크기\n"
     for i, n in ["작게", "보통", "크게"] { s += "{40 + i}|{tick(i == a.size)}|{n}\n" }
-    s += "|<|\n|>|설정\n50|{tick(a.speak)}|소리 내어 말하기\n51|{tick(a.follow)}|대답한 뒤 이어서 듣기\n52|{tick(a.roam)}|돌아다니기 (끄면 놓은 자리에 있음)\n"
+    s += "|<|\n|>|설정\n50|{tick(a.speak)}|소리 내어 말하기\n51|{tick(a.follow)}|대답한 뒤 이어서 듣기\n52|{tick(a.roam)}|돌아다니기 (끄면 놓은 자리에 있음)\n58|{tick(a.chatty)}|가끔 혼잣말하기\n"
     s += "53|{tick(read_file("qo:autostart") == "1")}|윈도우 시작할 때 실행\n|-|\n54||제미나이 키 넣기\n"
     if len(a.key) > 0 { s += "55||제미나이 키 지우기\n" }
-    s += "56||깃허브 코파일럿 로그인\n57||대화 내용 잊기\n|<|\n|-|\n"
+    s += "56||깃허브 코파일럿 로그인\n59||깃허브 코파일럿 설치\n57||대화 내용 잊기\n|<|\n|-|\n"
     if a.hidden { s += "60||나타나기\n" } else { s += "60||숨기 (작업 표시줄 아이콘으로)\n" }
     s += "61||끝내기\n"
     write_file("qo:menu", s)
 }
 fn on_menu(mut a: App, id: i64) {
-    if id >= 10 && id < 15 { if a.hidden { a.hidden = false }; become(mut a, id - 10) }
+    if id >= 10 && id < 16 { if a.hidden { a.hidden = false }; become(mut a, id - 10) }
     if id >= 20 && id < 23 { choose_ai(mut a, id - 20) }
     if id >= 40 && id < 43 { a.size = id - 40; save_config(a) }
     if id == 1 { a.hidden = false; listen(mut a) }
@@ -411,10 +616,12 @@ fn on_menu(mut a: App, id: i64) {
     if id == 50 { a.speak = !a.speak; if !a.speak { hush(mut a) }; save_config(a) }
     if id == 51 { a.follow = !a.follow; save_config(a) }
     if id == 52 { a.roam = !a.roam; if a.pet.mode == pet.WALK { pet.set(mut a.pet, pet.IDLE, 3.0) }; save_config(a) }
+    if id == 58 { a.chatty = !a.chatty; save_config(a) }
     if id == 53 { if read_file("qo:autostart") == "1" { write_file("qo:autostart", "0") } else { write_file("qo:autostart", "1") } }
     if id == 54 { a.hidden = false; ask_key(mut a) }
     if id == 55 { a.key = ""; write_file("qo:secret/gemini.key", ""); say_box(mut a, "제미나이 키를 지웠어.", "", 4.0) }
     if id == 56 { write_file("qo:login", "") }
+    if id == 59 { write_file("qo:install", "") }
     if id == 57 { clear(mut a.log); a.answer = ""; say_box(mut a, "다 잊었어. 새로 시작하자.", "", 4.0) }
     if id == 60 { if a.hidden { come(mut a) } else { hide(mut a) } }
     if id == 61 { a.quit = true }
@@ -431,6 +638,7 @@ fn press_box(mut a: App) -> bool {
     if len(what) == 0 { return false }
     shut_box(mut a)
     if what == "key" { ask_key(mut a) }
+    if what == "install" { write_file("qo:install", ""); say_box(mut a, "설치 창이 끝나면 나한테 다시 물어봐 줘. 그다음엔 로그인만 하면 돼.", "", 20.0) }
     if what == "login" { write_file("qo:login", ""); say_box(mut a, "로그인이 끝나면 다시 물어봐 줘.", "", 8.0) }
     return true
 }
@@ -442,26 +650,19 @@ fn click(mut a: App) {
     }
     if a.waiting {
         a.waiting = false
+        write_file("qo:copilotoff", "")
         pet.set(mut a.pet, pet.IDLE, 2.0)
         say_box(mut a, "알았어, 그만 생각할게.", "", 2.5)
         return
     }
     if a.pet.mode == pet.TALK || a.spoken { a.by_voice = false; hush(mut a); pet.set(mut a.pet, pet.IDLE, 3.0); a.bub_until = clock() + 8.0; return }
     if press_box(mut a) { return }
-    if a.pet.mode == pet.SLEEP { say_box(mut a, "흐암... 나 불렀어?", "", 3.0); pet.set(mut a.pet, pet.HAPPY, 1.6); return }
+    if a.pet.mode == pet.SLEEP { say_box(mut a, clone(a.soul.wake), "", 3.0); pet.set(mut a.pet, pet.HAPPY, 1.6); return }
     if !free_to_move(a) { return }
-    let lines = [
-        "도토리보다 네가 좋아!", "꼬리 만질 때는 살살!", "새싹이 간지러워.",
-        "노을 볼 시간이야?", "꼬리 불난 거 아니야.", "헤헤, 불렀어?",
-        "가시 조심! 농담이야.", "나 오늘 반짝이지?", "등 긁어 줄래?",
-        "부엉! 밤새우지 마.", "별 하나 줄까?", "고개 돌리기 볼래?",
-        "말랑말랑하지?", "귀는 한쪽만 접혔어.", "당근 말고 떡 좋아해.",
-    ]
     let r = pet.luck(mut a.pet)
     let k = pet.luck(mut a.pet)
-    let line = clone(lines[a.who * 3 + min((r * 3.0) as i64, 2)])
-    say_box(mut a, line, "", 2.8)
-    if k < 0.4 { pet.hop(mut a.pet, a.room.ratio) } else if k < 0.75 { pet.set(mut a.pet, pet.HAPPY, 1.8) } else { pet.set(mut a.pet, pet.WAVE, 1.8) }
+    say_box(mut a, soul.any(a.soul.tap, r), "", 2.8)
+    if k < a.soul.hop { pet.hop(mut a.pet, a.room.ratio) } else if k < a.soul.hop + (1.0 - a.soul.hop) * 0.6 { pet.set(mut a.pet, pet.HAPPY, 1.8) } else { pet.set(mut a.pet, pet.WAVE, 1.8) }
 }
 fn on_move(mut a: App, x: f64, y: f64) {
     if !a.down { return }
@@ -495,6 +696,12 @@ fn on_move(mut a: App, x: f64, y: f64) {
     a.pet.y = y + a.gy
 }
 fn on_up(mut a: App) {
+    if a.held_mic {
+        // 누른 채로 말하다 손을 떼면 기다리지 않고 바로 보낸다. 말하기 전에 뗐으면 계속 듣는다.
+        a.held_mic = false
+        if a.hearing && a.ear.talk >= 0.25 { send_voice(mut a) }
+        return
+    }
     if !a.down { return }
     a.down = false
     if !a.drag { click(mut a); return }
@@ -522,6 +729,7 @@ fn on_event(mut a: App, e: str) {
     else if n == "down" {
         if on_box { return }
         a.down = true
+        a.down_at = clock()
         a.drag = false
         a.sx = x
         a.sy = y
@@ -546,11 +754,14 @@ fn on_event(mut a: App, e: str) {
     else if n == "ask" { on_ask(mut a, rest) }
     else if n == "askoff" { close_ask(mut a) }
     else if n == "askmic" || n == "hot" { a.hidden = false; if a.hearing { click(mut a) } else { listen(mut a) } }
+    else if n == "part" { on_part(mut a, number(h, 1), rest) }
     else if n == "http" { on_http(mut a, number(h, 1), number(h, 2), rest) }
     else if n == "copilot" { on_copilot(mut a, number(h, 1), number(h, 2), rest) }
     else if n == "nomic" { if a.hearing { a.by_voice = false; mic_off(mut a); say_box(mut a, "마이크를 못 쓰고 있어. 윈도우 설정의 개인 정보 > 마이크에서 데스크톱 앱 허용을 확인해 줘.", "", 15.0) } }
     else if n == "spoke" {
-        if a.spoken {
+        a.spoke = number(h, 1)
+        // 더 읽을 문장이 줄에 있거나 답이 더 오는 중이면 아직 끝이 아니다.
+        if a.spoken && a.spoke == a.says && !a.flowing {
             // 목소리가 없는 컴퓨터에서는 바로 끝나므로 읽을 시간만큼은 입을 움직인다.
             let least = min(chat.letters(a.bub_text) as f64 * 0.07, 7.0)
             if a.pet.mode == pet.TALK && a.pet.t < least { a.pet.left = least - a.pet.t } else { talk_done(mut a) }
@@ -575,14 +786,14 @@ fn look_around(mut a: App) {
         a.room.ratio = ratio
         let side = (sizes[a.size] * ratio * 0.5) as i64 * 2
         a.room.side = side as f64
-        if side != a.art.side { a.art = draw.canvas(side) }
+        if side != a.art.side { a.art = draw.canvas(side); a.paper = flat.canvas(side) }
     }
 }
 
 fn main() {
     let c = load_config()
-    let who = pick(c, "who", 0, 4)
-    let body = animals.make(who)
+    let who = pick(c, "who", 0, 5)
+    let body = animals.make(who % NURI)
     let mesh = draw.build(body)
     let dev_key = read_file("qo:env/QOPILOT_KEY")
     var key = read_file("qo:secret/gemini.key")
@@ -592,23 +803,29 @@ fn main() {
     var seed = 88172645463325252 as u64
     for b in read_file("qo:time") + str(clock()) { seed = (seed ^ b as u64) *% 1099511628211 }
     var a = App {
-        who: who, body: body, mesh: mesh, art: draw.canvas(200), pet: pet.born(max(right - 320.0, 200.0), number(first, 4) as f64 + 60.0, seed),
+        who: who, name: "", kind: "", line: m.rgb(0), soul: soul.make(who), chatty: pick(c, "chatty", 1, 1) == 1, mumble_at: clock() + 150.0, body: body, mesh: mesh, art: draw.canvas(200), paper: flat.canvas(200), shape: nuri.shapes(), pet: pet.born(max(right - 320.0, 200.0), number(first, 4) as f64 + 60.0, seed),
         room: pet.Room { l: 0.0, t: 0.0, r: 1920.0, b: 1040.0, cx: 0.0, cy: 0.0, ratio: 1.0, side: 200.0, free: false, roam: true },
         ai: pick(c, "ai", 0, 2), size: pick(c, "size", 1, 2), speak: pick(c, "speak", 1, 1) == 1, follow: pick(c, "follow", 0, 1) == 1, roam: pick(c, "roam", 1, 1) == 1,
-        hidden: false, key: key, model: "gemini-flash-latest", base: read_file("qo:env/QOPILOT_BASE"),
+        hidden: false, key: key, base: read_file("qo:env/QOPILOT_BASE"),
         bub: [], bub_text: "", bub_act: "", bub_until: 0.0, bub_buf: "", bub_x: 0, bub_y: 0, bub_new: false,
         ask: false, ask_key: false, ask_at: 0.0,
-        down: false, drag: false, sx: 0.0, sy: 0.0, gx: 0.0, gy: 0.0, mx: 0.0, my: 0.0, mt: 0.0, turns: 0, way: 0.0,
+        down: false, down_at: 0.0, drag: false, sx: 0.0, sy: 0.0, gx: 0.0, gy: 0.0, mx: 0.0, my: 0.0, mt: 0.0, turns: 0, way: 0.0,
+        raw: "", flow: "", said: 0, flowing: false, says: 0, spoke: 0, later: "",
+        detour: false, step: 0, first_voice: 0, first_text: 0, held_mic: false, t_send: 0.0, t_first: 0.0, t_part: 0.0, t_ask: 0.0, tick: 0, speed: "",
         job: 0, waiting: false, why: TEXT, sent: "", question: "", held: "",
         log: [], answer: "", spoken: false, by_voice: false,
         hearing: false, ear: sound.ear(), full: false, quit: false,
     }
+    label(mut a)
     look_around(mut a)
-    write_file("qo:tip", "Qopilot - {a.body.name}")
+    write_file("qo:tip", "Qopilot - {a.name}")
     if len(c) == 0 {
         save_config(a)
-        say_box(mut a, "안녕! 난 {a.body.kind} {a.body.name}. 두 번 누르면 대화, 끌면 이동, 오른쪽 클릭하면 메뉴야. 말로 하려면 Ctrl+Alt+Q!", "", 14.0)
-    } else { say_box(mut a, "나 왔어!", "", 3.0) }
+        say_box(mut a, a.soul.hello + " 1초 꾹 누르면 말로, 두 번 누르면 글로 대화해. 끌면 이동, 오른쪽 클릭은 메뉴야.", "", 14.0)
+    } else {
+        let hour = number(split(read_file("qo:time"), ' '), 3)
+        if hour < 5 { say_box(mut a, clone(a.soul.late), "", 4.0) } else { say_box(mut a, clone(a.soul.back), "", 3.5) }
+    }
     var last = clock()
     var next = last
     while !a.quit {
@@ -631,16 +848,25 @@ fn main() {
             next = now + 0.3
             continue
         }
+        // 누른 채 1초: 말로 대화. 손을 떼거나 끌면 아니다.
+        if a.down && !a.drag && now - a.down_at >= 1.0 && !a.hearing && !a.waiting {
+            a.down = false
+            a.bub_act = ""
+            listen(mut a)
+            a.held_mic = a.hearing
+        }
         pet.step(mut a.pet, a.room, dt)
+        mumble(mut a, now)
+        watch(mut a, now)
         if a.pet.mode == pet.IDLE {
             if a.hearing { pet.set(mut a.pet, pet.HEAR, 0.0) } else if a.waiting { pet.set(mut a.pet, pet.THINK, 0.0) }
         }
         if a.pet.mode == pet.TALK && a.pet.left < 0.0 { talk_done(mut a) }
         if len(a.bub) > 0 && now > a.bub_until && !a.waiting && !a.hearing { shut_box(mut a) }
-        let q = pet.shown(a.pet)
-        draw.render(a.body, a.mesh, q, mut a.art)
         let s = a.art.side
-        write_file("qo:frame/0/{(a.pet.x - s as f64 * 0.5) as i64}/{(a.pet.y - s as f64 * 0.955) as i64}/{s}/{s}", a.art.bytes)
+        let spot = "qo:frame/0/{(a.pet.x - s as f64 * 0.5) as i64}/{(a.pet.y - s as f64 * 0.955) as i64}/{s}/{s}"
+        if a.who == NURI { flat.render(a.shape, pet.shown_flat(a.pet), mut a.paper); write_file(spot, a.paper.bytes) }
+        else { draw.render(a.body, a.mesh, pet.shown(a.pet), mut a.art); write_file(spot, a.art.bytes) }
         show_box(mut a)
         next = now + pet.pause(a.pet)
     }

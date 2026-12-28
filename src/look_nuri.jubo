@@ -1,0 +1,32 @@
+// 개발용: 누리를 자세별로 그림 파일로 뽑는다. jubo run src/look_nuri.jubo 폴더 크기
+use nuri
+use flat
+
+fn main() {
+    let a = args()
+    let side = parse_int(a[1])
+    var c = flat.canvas(side)
+    let art = nuri.shapes()
+    var spent = 0.0
+    for k in 0..12 {
+        var q = flat.rest()
+        if k == 1 { q.eyes = flat.EYE_HAPPY; q.mouth = 1.0; q.arm_r = 0.95; q.mark = 1.0; q.arm_l = 0.25 }
+        if k == 2 { q.phone = 1.0; q.look_x = 0.5; q.look_y = -0.3 }
+        if k == 3 { q.flip = -1.0; q.foot_l = 16.0; q.stride = 10.0; q.look_x = 0.8 }
+        if k == 4 { q.eyes = flat.EYE_WIDE; q.shadow = 0.0; q.lean = 0.4; q.mouth = 0.5; q.arm_l = 1.4; q.arm_r = 1.2; q.foot_l = 6.0; q.foot_r = -6.0 }
+        if k == 5 { q.eyes = flat.EYE_SHUT; q.tall = 0.93; q.lean = 0.05; q.mouth = 0.12; q.arm_r = -0.5 }
+        if k == 6 { q.eyes = flat.EYE_DIZZY; q.lean = -0.13; q.mouth = 0.35 }
+        if k == 7 { q.tall = 0.68; q.eyes = flat.EYE_WIDE }
+        if k == 8 { q.eyes = flat.EYE_HAPPY; q.arm_l = 1.5; q.arm_r = 1.4; q.mouth = 0.8; q.shadow = 0.0; q.tall = 1.08 }
+        if k == 9 { q.look_x = -1.0; q.look_y = 1.0; q.blink = 0.3; q.arm_l = 0.6; q.arm_r = 0.3 }
+        if k == 10 { q.lean = -0.6; q.shadow = 0.0; q.arm_l = 1.4; q.arm_r = 1.2 }
+        if k == 11 { q.arm_l = 1.0 }
+        let t0 = clock()
+        flat.render(art, q, mut c)
+        spent += clock() - t0
+        var s = "P6\n{side} {side}\n255\n"
+        for i in 0..side * side { for j in [2, 1, 0] { push(mut s, min(255, c.bytes[i * 4 + j] as i64 + (255 - c.bytes[i * 4 + 3] as i64)) as u8) } }
+        write_file("{a[0]}/{k + 10}.ppm", s)
+    }
+    print("한 장", spent / 12.0 * 1000.0, "ms")
+}
