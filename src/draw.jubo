@@ -1,0 +1,407 @@
+// 화면 그리기: 덩어리를 삼각형 그물로 바꾸고, 뼈대로 움직이고, 만화처럼 칠한다.
+use m
+use animals
+
+struct Mesh { p: [m.V3], n: [m.V3], b0: [i64], b1: [i64], w: [f64], t0: [i64], t1: [i64], t2: [i64], bone: [i64], mask: [i64] }
+// 자세. 각도는 라디안.
+struct Pose {
+    yaw: f64, pitch: f64, roll: f64, tall: f64,
+    head: m.V3, ear_l: f64, ear_r: f64, arm_l: m.V3, arm_r: m.V3, leg_l: f64, leg_r: f64, tail: m.V3,
+    blink: f64, eyes: i64, mouth: f64, look_x: f64, look_y: f64, shadow: f64,
+}
+const EYE_OPEN = 0
+const EYE_HAPPY = 1
+const EYE_SHUT = 2
+const EYE_DIZZY = 3
+const EYE_WIDE = 4
+
+struct Canvas { side: i64, z: [f64], tri: [i64], u: [f64], v: [f64], hi: [[u32]], out: [[u32]], bytes: str, near: [bool] }
+
+const LO_X = -1.24
+const LO_Y = -1.04
+const LO_Z = -1.0
+const CELL = 0.042
+const NX = 60
+const NY = 64
+const NZ = 44
+const FAR = -1000.0
+const TILE = 16      // 몸이 닿은 칸과 그 이웃 칸만 외곽선을 따진다
+
+fn rest() -> Pose {
+    let z = m.v(0.0, 0.0, 0.0)
+    return Pose { yaw: 0.0, pitch: 0.0, roll: 0.0, tall: 1.0, head: z, ear_l: 0.0, ear_r: 0.0, arm_l: z, arm_r: z, leg_l: 0.0, leg_r: 0.0, tail: z,
+        blink: 1.0, eyes: EYE_OPEN, mouth: 0.0, look_x: 0.0, look_y: 0.0, shadow: 1.0 }
+}
+fn canvas(side: i64) -> Canvas {
+    let s = side * 2
+    return Canvas { side: side, z: [FAR; s * s], tri: [-1; s * s], u: [0.0; s * s], v: [0.0; s * s], hi: [[0 as u32; s * s]], out: [[0 as u32; side * side]], bytes: "", near: [false; (s / TILE + 1) * (s / TILE + 1)] }
+}
+
+fn _slot(x: i64, y: i64, z: i64) -> i64 { return (z * (NY + 1) + y) * (NX + 1) + x }
+fn _spot(x: f64, y: f64, z: f64) -> m.V3 { return m.v(LO_X + x * CELL, LO_Y + y * CELL, LO_Z + z * CELL) }
+fn _slope(bs: [animals.Blob], p: m.V3) -> m.V3 {
+    let e = 0.004
+    return m.unit(m.v(
+        animals.field(bs, m.v(p.x + e, p.y, p.z)) - animals.field(bs, m.v(p.x - e, p.y, p.z)),
+        animals.field(bs, m.v(p.x, p.y + e, p.z)) - animals.field(bs, m.v(p.x, p.y - e, p.z)),
+        animals.field(bs, m.v(p.x, p.y, p.z + e)) - animals.field(bs, m.v(p.x, p.y, p.z - e))))
+}
+struct Hold { a: i64, b: i64, w: f64 }
+// 가까운 뼈 둘과 섞는 비율.
+fn _hold(a: animals.Animal, p: m.V3) -> Hold {
+    var near = [9.0; animals.BONES]
+    for b in a.blobs { near[b.bone] = min(near[b.bone], animals.dist(b, p)) }
+    var i = 0
+    for k in 0..len(near) { if near[k] < near[i] { i = k } }
+    var j = -1
+    for k in 0..len(near) { if k != i && (j < 0 || near[k] < near[j]) { j = k } }
+    let gap = near[j] - near[i]
+    // 팔은 몸통과 거의 안 섞는다. 섞으면 팔을 들 때 옆구리가 늘어난다.
+    var hard = 5.0
+    if i == animals.ARM_L || i == animals.ARM_R || j == animals.ARM_L || j == animals.ARM_R { hard = 16.0 }
+    return Hold { a: i, b: j, w: m.clamp(0.5 + gap * hard, 0.5, 1.0) }
+}
+
+// 겉면을 따라 점을 놓고 이웃끼리 잇는다(surface nets).
+fn build(a: animals.Animal) -> Mesh {
+    let total = (NX + 1) * (NY + 1) * (NZ + 1)
+    var d = [0.0; total]
+    par for i in 0..len(d) {
+        let x = i % (NX + 1)
+        let y = i / (NX + 1) % (NY + 1)
+        let z = i / ((NX + 1) * (NY + 1))
+        d[i] = animals.field(a.blobs, _spot(x as f64, y as f64, z as f64))
+    }
+    var id = [-1; total]
+    var p: [m.V3] = []
+    for z in 0..NZ { for y in 0..NY { for x in 0..NX {
+        var hits = 0
+        var s = m.v(0.0, 0.0, 0.0)
+        for e in 0..12 {
+            // 축 하나를 따라가는 모서리 12개
+            let axis = e / 4
+            let q = e % 4
+            var ax = 0
+            var ay = 0
+            var az = 0
+            if axis == 0 { ay = q & 1; az = q >> 1 } else if axis == 1 { ax = q & 1; az = q >> 1 } else { ax = q & 1; ay = q >> 1 }
+            var bx = ax
+            var by = ay
+            var bz = az
+            if axis == 0 { bx = 1 } else if axis == 1 { by = 1 } else { bz = 1 }
+            let da = d[_slot(x + ax, y + ay, z + az)]
+            let db = d[_slot(x + bx, y + by, z + bz)]
+            if (da < 0.0) != (db < 0.0) {
+                let t = da / (da - db)
+                s = m.add3(s, m.v(ax as f64 + (bx - ax) as f64 * t, ay as f64 + (by - ay) as f64 * t, az as f64 + (bz - az) as f64 * t))
+                hits += 1
+            }
+        }
+        if hits > 0 {
+            let k = 1.0 / hits as f64
+            id[_slot(x, y, z)] = len(p)
+            push(mut p, _spot(x as f64 + s.x * k, y as f64 + s.y * k, z as f64 + s.z * k))
+        }
+    } } }
+    let count = len(p)
+    var n = [m.v(0.0, 1.0, 0.0); count]
+    par for i in 0..len(n) { n[i] = _slope(a.blobs, p[i]) }
+    par for i in 0..len(p) { p[i] = m.sub3(p[i], m.mul3(n[i], m.clamp(animals.field(a.blobs, p[i]), -0.03, 0.03))) }
+    par for i in 0..len(n) { n[i] = _slope(a.blobs, p[i]) }
+    var h = [Hold { a: 0, b: 0, w: 1.0 }; count]
+    par for i in 0..len(h) { h[i] = _hold(a, p[i]) }
+    var g = Mesh { p: p, n: n, b0: [], b1: [], w: [], t0: [], t1: [], t2: [], bone: [], mask: [] }
+    for x in h { push(mut g.b0, x.a); push(mut g.b1, x.b); push(mut g.w, x.w) }
+    for z in 1..NZ { for y in 1..NY { for x in 1..NX {
+        let here = d[_slot(x, y, z)] < 0.0
+        if here != (d[_slot(x + 1, y, z)] < 0.0) { _quad(mut g, id[_slot(x, y - 1, z - 1)], id[_slot(x, y, z - 1)], id[_slot(x, y, z)], id[_slot(x, y - 1, z)], here) }
+        if here != (d[_slot(x, y + 1, z)] < 0.0) { _quad(mut g, id[_slot(x - 1, y, z - 1)], id[_slot(x - 1, y, z)], id[_slot(x, y, z)], id[_slot(x, y, z - 1)], here) }
+        if here != (d[_slot(x, y, z + 1)] < 0.0) { _quad(mut g, id[_slot(x - 1, y - 1, z)], id[_slot(x, y - 1, z)], id[_slot(x, y, z)], id[_slot(x - 1, y, z)], here) }
+    } } }
+    // 삼각형마다 닿을 수 있는 붓만 적어 둔다. 그릴 때 나머지는 건너뛴다.
+    var mask = [0; len(g.t0)]
+    par for i in 0..len(mask) {
+        var bits = 0
+        for k, q in a.paints {
+            let b0 = g.bone[i]
+            if q.bone != b0 && q.bone != g.b1[g.t0[i]] { continue }
+            let r = min(animals.ratio(q.at, g.p[g.t0[i]]), min(animals.ratio(q.at, g.p[g.t1[i]]), animals.ratio(q.at, g.p[g.t2[i]])))
+            if r < 1.0 + 0.05 / min(q.at.r.x, min(q.at.r.y, q.at.r.z)) { bits = bits | 1 << k }
+        }
+        mask[i] = bits
+    }
+    g.mask = mask
+    return g
+}
+fn _quad(mut g: Mesh, a: i64, b: i64, c: i64, d: i64, flip: bool) {
+    if !flip { _tri(mut g, a, b, c); _tri(mut g, a, c, d) } else { _tri(mut g, a, c, b); _tri(mut g, a, d, c) }
+}
+fn _tri(mut g: Mesh, a: i64, b: i64, c: i64) {
+    let k = g.b0[a]
+    push(mut g.t0, a)
+    push(mut g.t1, b)
+    push(mut g.t2, c)
+    push(mut g.bone, k)
+}
+
+fn _bones(a: animals.Animal, q: Pose) -> [m.Mat] {
+    var root = m.spin(a.pivot[0], m.v(q.pitch, q.yaw, q.roll))
+    // 발바닥을 바닥에 둔 채 눌리고 늘어난다.
+    let wide = 1.0 / sqrt(q.tall)
+    var s = m.stretch(m.same(), wide, q.tall)
+    s.t = m.v(0.0, -0.95 * (1.0 - q.tall), 0.0)
+    root = m.then(root, s)
+    let head = m.then(root, m.spin(a.pivot[animals.HEAD], q.head))
+    return [
+        root, head,
+        m.then(head, m.spin(a.pivot[animals.EAR_L], m.v(0.0, 0.0, q.ear_l))),
+        m.then(head, m.spin(a.pivot[animals.EAR_R], m.v(0.0, 0.0, 0.0 - q.ear_r))),
+        m.then(root, m.spin(a.pivot[animals.ARM_L], q.arm_l)),
+        m.then(root, m.spin(a.pivot[animals.ARM_R], m.v(q.arm_r.x, 0.0 - q.arm_r.y, 0.0 - q.arm_r.z))),
+        m.then(root, m.spin(a.pivot[animals.LEG_L], m.v(q.leg_l, 0.0, 0.0))),
+        m.then(root, m.spin(a.pivot[animals.LEG_R], m.v(q.leg_r, 0.0, 0.0))),
+        m.then(root, m.spin(a.pivot[animals.TAIL], q.tail)),
+    ]
+}
+
+const INK = 0x2a1a2e
+
+fn _eye(f: animals.Face, q: Pose, x: f64, y: f64, own under: m.V3) -> m.V3 {
+    var side = 1.0
+    if x < 0.0 { side = -1.0 }
+    let dx = x * side - f.ex
+    let dy = y - f.ey
+    let ink = m.rgb(INK)
+    if q.eyes == EYE_HAPPY || q.eyes == EYE_SHUT || q.blink < 0.12 {
+        let t = dx / (f.rx * 1.15)
+        if abs(t) > 1.0 { return under }
+        var bend = 0.055 * (1.0 - t * t) - 0.02
+        if q.eyes != EYE_HAPPY { bend = 0.01 - bend }
+        if abs(dy - bend) < 0.021 * sqrt(1.0 - t * t * 0.8) { return ink }
+        return under
+    }
+    if q.eyes == EYE_DIZZY {
+        // 엑스 표 눈
+        if max(abs(dx), abs(dy)) < 0.085 && abs(abs(dx) - abs(dy)) < 0.026 { return ink }
+        return under
+    }
+    var big = 1.0
+    if q.eyes == EYE_WIDE { big = 1.14 }
+    let ry = f.ry * q.blink * big
+    let rx = f.rx * big
+    let ux = dx / rx
+    let uy = dy / ry
+    let r = ux * ux + uy * uy
+    if r > 1.0 { return under }
+    // 흰자 바깥쪽 살짝, 그 안에 눈동자
+    let lx = (dx * side - q.look_x * 0.022) / rx
+    let ly = (dy - q.look_y * 0.022) / (f.ry * big)
+    let h1 = (lx + 0.30) * (lx + 0.30) + (ly - 0.38) * (ly - 0.38) * 1.5
+    if h1 < 0.095 { return m.v(1.0, 1.0, 1.0) }
+    let h2 = (lx - 0.34) * (lx - 0.34) + (ly + 0.40) * (ly + 0.40)
+    if h2 < 0.028 { return m.v(1.0, 1.0, 1.0) }
+    if r > 0.80 { return ink }
+    let pupil = lx * lx * 2.6 + (ly - 0.03) * (ly - 0.03) * 2.0
+    if pupil < 0.42 { return ink }
+    return m.mix(m.mul3(f.iris, 0.45), m.mix(f.iris, m.v(1.0, 1.0, 1.0), 0.28), m.smooth(0.55, -0.85, ly))
+}
+fn _face(f: animals.Face, q: Pose, p: m.V3, own base: m.V3) -> m.V3 {
+    var c = base
+    // 볼
+    let bx = (abs(p.x) - f.ex - 0.115) / 0.085
+    let by = (p.y - f.ey + 0.165) / 0.055
+    c = m.mix(c, f.cheek, 0.75 * m.smooth(1.0, 0.75, bx * bx + by * by))
+    if f.mouth {
+        let nx = p.x / 0.042
+        let ny = (p.y - f.ny) / 0.028
+        if nx * nx + ny * ny < 1.0 { return f.nose }
+    }
+    if q.mouth > 0.06 {
+        let mx = p.x / (0.055 + 0.025 * q.mouth)
+        let my = (p.y - f.my + 0.035 * q.mouth) / (0.012 + 0.062 * q.mouth)
+        let r = mx * mx + my * my
+        if r < 1.0 && my < 0.62 {
+            if r > 0.72 || my > 0.45 { return m.rgb(INK) }
+            if my < -0.25 { return m.rgb(0xf58a93) }
+            return m.rgb(0x8c2f45)
+        }
+    } else if f.mouth {
+        let t = abs(p.x) / 0.075
+        if t < 1.0 && abs(p.y - f.my + 0.022 * sin(t * 3.14159)) < 0.009 { return m.rgb(INK) }
+    }
+    return _eye(f, q, p.x, p.y, c)
+}
+
+fn _pack(c: m.V3, a: i64) -> u32 {
+    let r = (m.clamp(c.x, 0.0, 1.0) * 255.0) as i64
+    let g = (m.clamp(c.y, 0.0, 1.0) * 255.0) as i64
+    let b = (m.clamp(c.z, 0.0, 1.0) * 255.0) as i64
+    return (a << 24 | r << 16 | g << 8 | b) as u32
+}
+fn _shade(a: animals.Animal, g: Mesh, nrm: [m.V3], q: Pose, c: Canvas, i: i64) -> u32 {
+    let s = c.side * 2
+    let t = c.tri[i]
+    let x = i % s
+    let y = i / s
+    if t < 0 {
+        // 몸 밖: 바로 옆이 몸이면 외곽선, 바닥이면 그림자.
+        let e = max(1, s / 170)
+        if c.near[y / TILE * (s / TILE + 1) + x / TILE] { for k in 0..12 {
+            var ox = 0
+            var oy = 0
+            if k < 4 { ox = (k & 1) * 2 - 1; oy = (k >> 1) * 2 - 1 }
+            else if k < 6 { ox = (k & 1) * 2 - 1 }
+            else if k < 8 { oy = (k & 1) * 2 - 1 }
+            else if k < 10 { ox = ((k & 1) * 2 - 1) * 2 }
+            else { oy = ((k & 1) * 2 - 1) * 2 }
+            let nx = x + ox * e
+            let ny = y + oy * e
+            if nx >= 0 && ny >= 0 && nx < s && ny < s && c.tri[ny * s + nx] >= 0 { return _pack(a.line, 255) }
+        } }
+        if q.shadow > 0.01 && y * 10 > s * 9 {
+            let u = (x as f64 / s as f64 - 0.5) / (0.21 * q.shadow + 0.02)
+            let w = (y as f64 / s as f64 - 0.955) / 0.030
+            let r = u * u + w * w
+            if r < 1.0 { return _pack(m.v(0.0, 0.0, 0.0), (90.0 * q.shadow * m.smooth(1.0, 0.2, r)) as i64) }
+        }
+        return 0
+    }
+    let i0 = g.t0[t]
+    let i1 = g.t1[t]
+    let i2 = g.t2[t]
+    let k0 = c.u[i]
+    let k1 = c.v[i]
+    let k2 = 1.0 - k0 - k1
+    let p = m.add3(m.add3(m.mul3(g.p[i0], k0), m.mul3(g.p[i1], k1)), m.mul3(g.p[i2], k2))
+    let n = m.unit(m.add3(m.add3(m.mul3(nrm[i0], k0), m.mul3(nrm[i1], k1)), m.mul3(nrm[i2], k2)))
+    var col = a.base
+    var bits = g.mask[t]
+    var k = 0
+    while bits != 0 {
+        if bits & 1 == 1 {
+            let r = animals.ratio(a.paints[k].at, p)
+            if r < 1.0 { col = m.mix(col, a.paints[k].col, m.smooth(1.0, 1.0 - a.paints[k].soft, r)) }
+        }
+        bits = bits >> 1
+        k += 1
+    }
+    var flat = false
+    if g.bone[t] == animals.HEAD && p.z > 0.12 && p.y < 0.56 {
+        let was = col
+        col = _face(a.face, q, p, col)
+        flat = abs(p.x) < 0.42 && m.dot3(m.sub3(was, col), m.sub3(was, col)) > 0.12
+    }
+    // 빛 두 단계 + 가장자리 빛
+    let light = n.x * -0.42 + n.y * 0.66 + n.z * 0.62
+    var k3 = 0.80 + 0.20 * m.smooth(-0.10, 0.16, light) + 0.07 * m.smooth(0.72, 0.95, light)
+    if flat { k3 = max(k3, 0.95) }
+    // 얼굴 앞면에는 짙은 그늘을 안 드리운다.
+    if g.bone[t] == animals.HEAD { k3 = max(k3, 0.97 * m.smooth(0.10, 0.26, p.z) * m.smooth(-0.03, 0.06, p.y)) }
+    var cool = m.v(col.x * (0.62 + 0.38 * k3), col.y * (0.52 + 0.48 * k3), col.z * (0.72 + 0.28 * k3))
+    cool = m.mul3(cool, 0.45 + 0.55 * k3)
+    let rim = m.smooth(0.62, 0.90, 1.0 - max(n.z, 0.0)) * m.smooth(0.1, 0.6, n.y)
+    col = m.mix(cool, m.v(1.0, 1.0, 1.0), rim * 0.28)
+    // 앞뒤로 겹친 곳의 안쪽 선
+    let e = max(1, s / 200)
+    if x >= e && y >= e && x < s - e && y < s - e {
+        let z = c.z[i]
+        let far = max(max(c.z[i - e], c.z[i + e]), max(c.z[i - e * s], c.z[i + e * s]))
+        if far - z > 0.13 { col = m.mix(col, a.line, 0.75) }
+    }
+    return _pack(col, 255)
+}
+
+fn render(a: animals.Animal, g: Mesh, q: Pose, mut c: Canvas) {
+    let s = c.side * 2
+    let bones = _bones(a, q)
+    let count = len(g.p)
+    var sx = [0.0; count]
+    var sy = [0.0; count]
+    var sz = [0.0; count]
+    var nrm = [m.v(0.0, 0.0, 1.0); count]
+    // 살짝 내려다보는 카메라
+    let cam = m.spin(m.v(0.0, 0.0, 0.0), m.v(0.10, 0.0, 0.0))
+    let scale = s as f64 / 2.72
+    for i in 0..count {
+        let w = g.w[i]
+        let p = m.mix(m.apply(bones[g.b1[i]], g.p[i]), m.apply(bones[g.b0[i]], g.p[i]), w)
+        let v = m.apply(cam, p)
+        let near = 1.0 / (1.0 - v.z * 0.10)
+        sx[i] = s as f64 * 0.5 + v.x * near * scale
+        sy[i] = s as f64 * 0.955 - (v.y * near + 0.95) * scale
+        sz[i] = v.z
+        nrm[i] = m.turn(cam, m.mix(m.turn(bones[g.b1[i]], g.n[i]), m.turn(bones[g.b0[i]], g.n[i]), w))
+    }
+    for i in 0..s * s { c.z[i] = FAR; c.tri[i] = -1 }
+    let row = s / TILE + 1
+    for i in 0..len(c.near) { c.near[i] = false }
+    for t in 0..len(g.t0) {
+        let i0 = g.t0[t]
+        let i1 = g.t1[t]
+        let i2 = g.t2[t]
+        let x0 = sx[i0]
+        let y0 = sy[i0]
+        let x1 = sx[i1]
+        let y1 = sy[i1]
+        let x2 = sx[i2]
+        let y2 = sy[i2]
+        let area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+        if area <= 0.0000001 { continue }
+        let inv = 1.0 / area
+        let lx = max(0, ceil(min(x0, min(x1, x2)) - 0.5) as i64)
+        let hx = min(s - 1, floor(max(x0, max(x1, x2)) - 0.5) as i64)
+        let ly = max(0, ceil(min(y0, min(y1, y2)) - 0.5) as i64)
+        let hy = min(s - 1, floor(max(y0, max(y1, y2)) - 0.5) as i64)
+        if lx <= hx && ly <= hy {
+            for ty in max(0, ly / TILE - 1)..min(row, hy / TILE + 2) { for tx in max(0, lx / TILE - 1)..min(row, hx / TILE + 2) { c.near[ty * row + tx] = true } }
+        }
+        for y in ly..hy + 1 {
+            let py = y as f64 + 0.5
+            for x in lx..hx + 1 {
+                let px = x as f64 + 0.5
+                let e0 = ((x2 - x1) * (py - y1) - (y2 - y1) * (px - x1)) * inv
+                let e1 = ((x0 - x2) * (py - y2) - (y0 - y2) * (px - x2)) * inv
+                let e2 = 1.0 - e0 - e1
+                if e0 < 0.0 || e1 < 0.0 || e2 < 0.0 { continue }
+                let z = sz[i0] * e0 + sz[i1] * e1 + sz[i2] * e2
+                let at = y * s + x
+                if z > c.z[at] { c.z[at] = z; c.tri[at] = t; c.u[at] = e0; c.v[at] = e1 }
+            }
+        }
+    }
+    // par for는 지역 배열만 고칠 수 있어서 버퍼를 꺼냈다가 되돌려 놓는다.
+    var hi = pop(mut c.hi)
+    par for i in 0..len(hi) { hi[i] = _shade(a, g, nrm, q, c, i) }
+    // 네 점을 하나로 줄이며 투명도를 곱해 둔다(윈도우 투명 창이 원하는 형식).
+    var out = pop(mut c.out)
+    par for i in 0..len(out) {
+        let x = i % (s / 2) * 2
+        let y = i / (s / 2) * 2
+        if y * 10 < s * 9 && !c.near[y / TILE * (s / TILE + 1) + x / TILE] { out[i] = 0; continue }
+        var sum_a = 0
+        var r = 0
+        var gr = 0
+        var b = 0
+        for k in 0..4 {
+            let v = hi[(y + (k >> 1)) * s + x + (k & 1)] as i64
+            let al = v >> 24
+            sum_a += al
+            r += (v >> 16 & 255) * al
+            gr += (v >> 8 & 255) * al
+            b += (v & 255) * al
+        }
+        out[i] = ((sum_a / 4) << 24 | (r / 1020) << 16 | (gr / 1020) << 8 | b / 1020) as u32
+    }
+    to_bytes(out, mut c.bytes)
+    push(mut c.hi, hi)
+    push(mut c.out, out)
+}
+fn to_bytes(px: [u32], mut out: str) {
+    clear(mut out)
+    for p in px {
+        push(mut out, (p & 255) as u8)
+        push(mut out, (p >> 8 & 255) as u8)
+        push(mut out, (p >> 16 & 255) as u8)
+        push(mut out, (p >> 24) as u8)
+    }
+}

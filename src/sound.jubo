@@ -1,0 +1,103 @@
+// 마이크 소리(16kHz, 16비트)에서 말한 구간을 찾고 WAV와 base64로 바꾼다.
+const RATE = 16000
+
+struct Ear { pcm: str, floor: f64, level: f64, talk: f64, quiet: f64, time: f64 }
+enum Heard { More, Done, Nothing }
+
+fn ear() -> Ear { return Ear { pcm: "", floor: 200.0, level: 0.0, talk: 0.0, quiet: 0.0, time: 0.0 } }
+
+fn loud(s: str) -> f64 {
+    let n = len(s) / 2
+    if n == 0 { return 0.0 }
+    var e = 0.0
+    for i in 0..n {
+        var v = s[i * 2] as i64 | (s[i * 2 + 1] as i64) << 8
+        if v >= 32768 { v -= 65536 }
+        e += (v * v) as f64
+    }
+    return sqrt(e / n as f64)
+}
+// 0.1초쯤 되는 조각을 하나씩 넣는다. 말하다가 1.1초 조용하면 끝.
+fn hear(mut e: Ear, bit: str) -> Heard {
+    let dt = (len(bit) / 2) as f64 / RATE as f64
+    let v = loud(bit)
+    e.level = v
+    e.time += dt
+    append(mut e.pcm, bit)
+    if e.talk == 0.0 {
+        // 방 소음은 내려갈 때 빨리, 올라갈 때 천천히 따라간다.
+        if v < e.floor { e.floor = e.floor * 0.5 + v * 0.5 } else { e.floor = e.floor * 0.95 + min(v, 1500.0) * 0.05 }
+    }
+    if v > max(260.0, e.floor * 2.4) { e.talk += dt; e.quiet = 0.0 }
+    else {
+        e.quiet += dt
+        // 딱 소리 한 번은 말로 안 친다.
+        if e.talk < 0.25 && e.quiet > 0.5 { e.talk = 0.0 }
+    }
+    if e.talk >= 0.25 && e.quiet > 1.1 { return Heard.Done }
+    if e.time > 25.0 { if e.talk >= 0.25 { return Heard.Done }; return Heard.Nothing }
+    if e.talk == 0.0 && e.time > 7.0 { return Heard.Nothing }
+    if e.talk == 0.0 && len(e.pcm) > RATE * 2 {
+        // 말하기 전 소리는 1초만 남긴다.
+        e.pcm = substr(e.pcm, len(e.pcm) - RATE, len(e.pcm))
+    }
+    return Heard.More
+}
+fn _le(mut o: str, v: i64, n: i64) { for i in 0..n { push(mut o, (v >> i * 8 & 255) as u8) } }
+fn wav(pcm: str) -> str {
+    var o = "RIFF"
+    _le(mut o, 36 + len(pcm), 4)
+    o += "WAVEfmt "
+    _le(mut o, 16, 4)
+    _le(mut o, 1, 2)
+    _le(mut o, 1, 2)
+    _le(mut o, RATE, 4)
+    _le(mut o, RATE * 2, 4)
+    _le(mut o, 2, 2)
+    _le(mut o, 16, 2)
+    o += "data"
+    _le(mut o, len(pcm), 4)
+    o += pcm
+    return o
+}
+fn base64(s: str) -> str {
+    let t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    var o = ""
+    var i = 0
+    while i < len(s) {
+        let left = len(s) - i
+        var v = (s[i] as i64) << 16
+        if left > 1 { v = v | (s[i + 1] as i64) << 8 }
+        if left > 2 { v = v | s[i + 2] as i64 }
+        push(mut o, t[v >> 18 & 63])
+        push(mut o, t[v >> 12 & 63])
+        if left > 1 { push(mut o, t[v >> 6 & 63]) } else { o += "=" }
+        if left > 2 { push(mut o, t[v & 63]) } else { o += "=" }
+        i += 3
+    }
+    return o
+}
+
+fn _tone(v: i64) -> str {
+    var s = ""
+    for i in 0..1600 { var x = v; if i / 20 % 2 == 1 { x = 65536 - v }; _le(mut s, x & 65535, 2) }
+    return s
+}
+test "base64" { assert(base64("a") == "YQ==" && base64("ab") == "YWI=" && base64("abc") == "YWJj" && base64("") == "") }
+test "말 구간" {
+    var e = ear()
+    var n = 0
+    var done = false
+    while !done && n < 200 {
+        var v = 50
+        if n >= 10 && n < 25 { v = 3000 }
+        match hear(mut e, _tone(v)) { More => n += 1 Done => done = true Nothing => fail("못 들음") }
+    }
+    assert(done && n > 34 && n < 40, "끝난 때 {n}")
+    assert(len(wav(e.pcm)) == len(e.pcm) + 44)
+}
+test "조용하면 그만" {
+    var e = ear()
+    for i in 0..200 { match hear(mut e, _tone(40)) { Nothing => { assert(i > 60 && i < 80); return } Done => fail("잘못 들음") More => continue } }
+    fail("안 끝남")
+}

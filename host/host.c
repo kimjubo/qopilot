@@ -1,0 +1,749 @@
+/* Qopilot 장치층. Jubo에는 창, 소리, 네트워크가 없어서 여기서만 윈도우를 부른다.
+   Jubo의 read_file / write_file 중 이름이 "qo:"로 시작하는 것을 링커(--wrap)로 가로챈다.
+   판단은 하지 않는다. 무엇을 그리고 말할지는 전부 src/의 Jubo 코드가 정한다. */
+#define UNICODE
+#define _UNICODE
+#define _WIN32_WINNT 0x0A00
+#define COBJMACROS
+#include <windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <commctrl.h>
+#include <winhttp.h>
+#include <mmsystem.h>
+#include <wincrypt.h>
+#include <sapi.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { uint8_t *data; int64_t len, cap; } Vec;
+extern void jubo_grow(Vec *v, int64_t need, int64_t size);
+extern void __real_jubo_read_file(Vec *out, const uint8_t *p, int64_t n, int32_t line);
+extern void __real_jubo_write_file(const uint8_t *p, int64_t n, const uint8_t *d, int64_t dn, int32_t line);
+
+static const GUID IID_Voice = {0x6C44DF74, 0x72B9, 0x4992, {0xA1, 0xEC, 0xEF, 0x99, 0x6E, 0x04, 0x22, 0xD4}};
+static const GUID CLSID_Voice = {0x96749377, 0x3391, 0x11D2, {0x9E, 0xE3, 0x00, 0xC0, 0x4F, 0x79, 0x73, 0x96}};
+
+/* ---- 글자 변환 ---- */
+static wchar_t *wide(const char *s, int64_t n) {
+    int k = MultiByteToWideChar(CP_UTF8, 0, s, (int)n, 0, 0);
+    wchar_t *w = calloc((size_t)k + 1, sizeof *w);
+    if (k) MultiByteToWideChar(CP_UTF8, 0, s, (int)n, w, k);
+    return w;
+}
+static char *utf8(const wchar_t *w, int *len) {
+    int k = WideCharToMultiByte(CP_UTF8, 0, w, -1, 0, 0, 0, 0);
+    char *s = calloc((size_t)k + 1, 1);
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, s, k, 0, 0);
+    if (len) *len = k ? k - 1 : 0;
+    return s;
+}
+static void give(Vec *out, const void *p, int64_t n) {
+    out->data = 0; out->len = out->cap = 0;
+    if (n <= 0) return;
+    jubo_grow(out, n, 1);
+    memcpy(out->data, p, (size_t)n);
+    out->len = n;
+}
+
+/* ---- 사건 줄: 창과 일꾼들이 넣고 Jubo가 하나씩 꺼낸다 ---- */
+typedef struct Ev { struct Ev *next; int kind; size_t n; char b[]; } Ev;
+static CRITICAL_SECTION mu;
+static HANDLE wake;
+static Ev *head, *tail;
+static void emit2(int kind, const char *h, const void *p, size_t n) {
+    size_t k = strlen(h);
+    Ev *e = malloc(sizeof *e + k + n + 1);
+    if (!e) return;
+    e->next = 0; e->kind = kind; e->n = k + n;
+    memcpy(e->b, h, k);
+    if (n) memcpy(e->b + k, p, n);
+    EnterCriticalSection(&mu);
+    /* 연달아 온 마우스 이동은 마지막 것만 남긴다. */
+    if (kind == 1 && tail && tail->kind == 1 && tail->n >= e->n) { memcpy(tail->b, e->b, e->n); tail->n = e->n; free(e); }
+    else { if (tail) tail->next = e; else head = e; tail = e; }
+    LeaveCriticalSection(&mu);
+    SetEvent(wake);
+}
+static void emit(const char *h) { emit2(0, h, 0, 0); }
+
+/* ---- 창 ---- */
+#define WM_TRAY (WM_APP + 1)
+#define WM_ASK (WM_APP + 2)
+#define WM_ASKOFF (WM_APP + 3)
+#define WM_MENU (WM_APP + 4)
+#define WM_VOICETYPE (WM_APP + 5)
+#define WM_TIP (WM_APP + 6)
+#define WM_HELLO (WM_APP + 7)
+static HWND win[2], ask, edit;
+static HANDLE ready;
+static HINSTANCE inst;
+static HICON icon;
+static HFONT ask_font;
+static UINT taskbar_made;
+static int ask_dpi = 96;
+static struct { HDC dc; HBITMAP bmp; void *bits; int w, h; } surf[2];
+static CRITICAL_SECTION surf_mu;
+
+static int which(HWND h) { return h == win[1]; }
+static void mouse(HWND h, const char *name, int kind, int btn) {
+    POINT p; char b[96];
+    DWORD m = GetMessagePos();
+    p.x = GET_X_LPARAM(m); p.y = GET_Y_LPARAM(m);
+    snprintf(b, sizeof b, "%s %d %ld %ld %d\n", name, which(h), p.x, p.y, btn);
+    emit2(kind, b, 0, 0);
+}
+static void tray(DWORD op, const wchar_t *tip) {
+    NOTIFYICONDATAW d = {.cbSize = sizeof d, .hWnd = win[0], .uID = 1, .uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP, .uCallbackMessage = WM_TRAY, .hIcon = icon};
+    lstrcpynW(d.szTip, tip ? tip : L"Qopilot", 128);
+    Shell_NotifyIconW(op, &d);
+}
+static void show_menu(char *text) {
+    HMENU stack[8]; int top = 0;
+    stack[0] = CreatePopupMenu();
+    for (char *l = text; l && *l;) {
+        char *end = strchr(l, '\n');
+        if (end) *end = 0;
+        char *f = strchr(l, '|'), *t = f ? strchr(f + 1, '|') : 0;
+        if (t) {
+            wchar_t *w = wide(t + 1, (int64_t)strlen(t + 1));
+            if (f[1] == '-') AppendMenuW(stack[top], MF_SEPARATOR, 0, 0);
+            else if (f[1] == '>') { if (top < 7) { HMENU s = CreatePopupMenu(); AppendMenuW(stack[top], MF_POPUP, (UINT_PTR)s, w); stack[++top] = s; } }
+            else if (f[1] == '<') { if (top) top--; }
+            else AppendMenuW(stack[top], MF_STRING | (f[1] == 'c' ? MF_CHECKED : 0) | (f[1] == 'x' ? MF_GRAYED : 0), (UINT_PTR)atoi(l), w);
+            free(w);
+        }
+        l = end ? end + 1 : 0;
+    }
+    POINT p; GetCursorPos(&p);
+    SetForegroundWindow(win[0]);
+    int id = TrackPopupMenu(stack[0], TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, win[0], 0);
+    PostMessageW(win[0], WM_NULL, 0, 0);
+    DestroyMenu(stack[0]);
+    char b[32]; snprintf(b, sizeof b, "menu %d\n", id);
+    emit(b);
+}
+static LRESULT CALLBACK pet_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == taskbar_made && taskbar_made && h == win[0]) { tray(NIM_ADD, 0); return 0; }
+    switch (m) {
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_LBUTTONDOWN: SetCapture(h); mouse(h, "down", 0, 0); return 0;
+    case WM_LBUTTONDBLCLK: mouse(h, "double", 0, 0); return 0;
+    case WM_LBUTTONUP: if (GetCapture() == h) ReleaseCapture(); return 0;
+    case WM_CAPTURECHANGED: mouse(h, "up", 0, 0); return 0;
+    case WM_MOUSEMOVE: if (GetCapture() == h) mouse(h, "move", 1, 0); return 0;
+    case WM_RBUTTONUP: mouse(h, "right", 0, 1); return 0;
+    case WM_MOUSEWHEEL: mouse(h, "wheel", 0, GET_WHEEL_DELTA_WPARAM(w)); return 0;
+    case WM_SETCURSOR: SetCursor(LoadCursorW(0, IDC_HAND)); return TRUE;
+    case WM_HOTKEY: emit("hot\n"); return 0;
+    case WM_HELLO: emit("hello\n"); return 0;
+    case WM_TRAY:
+        if (l == WM_LBUTTONUP) emit("hello\n");
+        if (l == WM_RBUTTONUP) emit("right 0 0 0 1\n");
+        return 0;
+    case WM_MENU: show_menu((char *)l); free((void *)l); return 0;
+    case WM_TIP: tray(NIM_MODIFY, (wchar_t *)l); free((void *)l); return 0;
+    case WM_CLOSE: emit("close\n"); return 0;
+    case WM_ENDSESSION: if (w) emit("close\n"); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static int dp(int x) { return MulDiv(x, ask_dpi, 96); }
+static void ask_send(void) {
+    wchar_t *w = calloc(8001, sizeof *w);
+    GetWindowTextW(edit, w, 8000);
+    int n; char *s = utf8(w, &n);
+    SetWindowTextW(edit, L"");
+    emit2(0, "ask\n", s, (size_t)n);
+    SecureZeroMemory(w, 8001 * sizeof *w); SecureZeroMemory(s, (size_t)n);
+    free(w); free(s);
+}
+static LRESULT CALLBACK edit_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref) {
+    (void)id; (void)ref;
+    if (m == WM_KEYDOWN && w == VK_RETURN) { ask_send(); return 0; }
+    if (m == WM_KEYDOWN && w == VK_ESCAPE) { emit("askoff\n"); return 0; }
+    if (m == WM_CHAR && (w == '\r' || w == 27)) return 0;
+    return DefSubclassProc(h, m, w, l);
+}
+static void ask_paint(HDC dc, RECT r) {
+    int secret = SendMessageW(edit, EM_GETPASSWORDCHAR, 0, 0) != 0;
+    HBRUSH bg = CreateSolidBrush(RGB(255, 255, 255)), pink = CreateSolidBrush(RGB(242, 122, 94)), blue = CreateSolidBrush(RGB(75, 87, 168));
+    FillRect(dc, &r, bg);
+    HPEN pen = CreatePen(PS_SOLID, dp(2), RGB(74, 58, 92));
+    HGDIOBJ op = SelectObject(dc, pen), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    RoundRect(dc, 1, 1, r.right - 1, r.bottom - 1, r.bottom, r.bottom);
+    int R = dp(15), cy = r.bottom / 2, a = r.right - dp(60), b = r.right - dp(24);
+    SelectObject(dc, GetStockObject(NULL_PEN));
+    if (!secret) {
+        SelectObject(dc, pink); Ellipse(dc, a - R, cy - R, a + R, cy + R);
+        SelectObject(dc, GetStockObject(WHITE_BRUSH));
+        RoundRect(dc, a - dp(3), cy - dp(9), a + dp(4), cy + dp(3), dp(7), dp(7));
+        HPEN wp = CreatePen(PS_SOLID, dp(2), RGB(255, 255, 255));
+        SelectObject(dc, wp);
+        SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Arc(dc, a - dp(6), cy - dp(7), a + dp(6), cy + dp(6), a - dp(8), cy, a + dp(8), cy);
+        MoveToEx(dc, a, cy + dp(6), 0); LineTo(dc, a, cy + dp(10));
+        SelectObject(dc, GetStockObject(NULL_PEN));
+        DeleteObject(wp);
+    }
+    SelectObject(dc, blue); Ellipse(dc, b - R, cy - R, b + R, cy + R);
+    SelectObject(dc, GetStockObject(WHITE_BRUSH));
+    POINT t[3] = {{b - dp(5), cy - dp(7)}, {b + dp(8), cy}, {b - dp(5), cy + dp(7)}};
+    Polygon(dc, t, 3);
+    SelectObject(dc, op); SelectObject(dc, ob);
+    DeleteObject(bg); DeleteObject(pink); DeleteObject(blue); DeleteObject(pen);
+}
+typedef struct { int x, y, secret; wchar_t *hint; } Ask;
+static LRESULT CALLBACK ask_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_ASK: {
+        Ask *a = (Ask *)l;
+        MONITORINFO mi = {.cbSize = sizeof mi};
+        POINT p = {a->x, a->y};
+        HMONITOR mon = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(mon, &mi);
+        SetWindowPos(h, 0, a->x, a->y, 10, 10, SWP_NOACTIVATE | SWP_NOZORDER);
+        ask_dpi = (int)GetDpiForWindow(h);
+        if (!ask_dpi) ask_dpi = 96;
+        int W = dp(360), H = dp(46);
+        int x = max(mi.rcWork.left + 8, min(a->x - W / 2, mi.rcWork.right - W - 8));
+        int y = max(mi.rcWork.top + 8, min(a->y, mi.rcWork.bottom - H - 8));
+        if (ask_font) DeleteObject(ask_font);
+        ask_font = CreateFontW(-dp(15), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Malgun Gothic");
+        SendMessageW(edit, WM_SETFONT, (WPARAM)ask_font, TRUE);
+        SendMessageW(edit, EM_SETPASSWORDCHAR, a->secret ? 0x25CF : 0, 0);
+        SendMessageW(edit, EM_SETCUEBANNER, TRUE, (LPARAM)a->hint);
+        SetWindowTextW(edit, L"");
+        SetWindowRgn(h, CreateRoundRectRgn(0, 0, W + 1, H + 1, H, H), TRUE);
+        SetWindowPos(edit, 0, dp(20), (H - dp(22)) / 2, W - dp(a->secret ? 66 : 104), dp(22), SWP_NOZORDER);
+        SetWindowPos(h, HWND_TOPMOST, x, y, W, H, SWP_SHOWWINDOW);
+        SetForegroundWindow(h);
+        SetFocus(edit);
+        InvalidateRect(h, 0, TRUE);
+        free(a->hint); free(a);
+        return 0;
+    }
+    case WM_ASKOFF: SetWindowTextW(edit, L""); ShowWindow(h, SW_HIDE); return 0;
+    case WM_VOICETYPE: {
+        /* 윈도우 음성 입력(Win+H). 키 없이도 한국어를 받아쓴다. */
+        SetForegroundWindow(h); SetFocus(edit);
+        INPUT i[4] = {{.type = INPUT_KEYBOARD, .ki.wVk = VK_LWIN}, {.type = INPUT_KEYBOARD, .ki.wVk = 'H'}, {.type = INPUT_KEYBOARD, .ki = {'H', 0, KEYEVENTF_KEYUP}}, {.type = INPUT_KEYBOARD, .ki = {VK_LWIN, 0, KEYEVENTF_KEYUP}}};
+        SendInput(4, i, sizeof *i);
+        return 0;
+    }
+    case WM_ACTIVATE: if (LOWORD(w) != WA_INACTIVE) SetFocus(edit); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
+        ask_paint(dc, r); EndPaint(h, &ps); return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        RECT r; GetClientRect(h, &r);
+        int x = GET_X_LPARAM(l);
+        if (x > r.right - dp(42)) ask_send();
+        else if (x > r.right - dp(78) && !SendMessageW(edit, EM_GETPASSWORDCHAR, 0, 0)) emit("askmic\n");
+        else { ReleaseCapture(); SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION, 0); }
+        return 0;
+    }
+    case WM_CLOSE: emit("askoff\n"); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static DWORD WINAPI gui(void *p) {
+    (void)p;
+    CoInitializeEx(0, COINIT_APARTMENTTHREADED);
+    icon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    WNDCLASSW c = {.style = CS_DBLCLKS, .lpfnWndProc = pet_proc, .hInstance = inst, .lpszClassName = L"QopilotPet", .hIcon = icon};
+    RegisterClassW(&c);
+    WNDCLASSW d = {.style = CS_DROPSHADOW, .lpfnWndProc = ask_proc, .hInstance = inst, .lpszClassName = L"QopilotAsk", .hIcon = icon, .hCursor = LoadCursorW(0, IDC_ARROW)};
+    RegisterClassW(&d);
+    taskbar_made = RegisterWindowMessageW(L"TaskbarCreated");
+    for (int i = 0; i < 2; i++)
+        win[i] = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"QopilotPet", i ? L"Qopilot 말풍선" : L"Qopilot", WS_POPUP, 0, 0, 1, 1, 0, 0, inst, 0);
+    ask = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"QopilotAsk", L"Qopilot 대화", WS_POPUP | WS_CLIPCHILDREN, 0, 0, 10, 10, 0, 0, inst, 0);
+    edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 10, 10, ask, 0, inst, 0);
+    SendMessageW(edit, EM_SETLIMITTEXT, 7900, 0);
+    SetWindowSubclass(edit, edit_proc, 1, 0);
+    RegisterHotKey(win[0], 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q');
+    tray(NIM_ADD, 0);
+    SetEvent(ready);
+    MSG m;
+    while (GetMessageW(&m, 0, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageW(&m); }
+    return 0;
+}
+
+/* ---- 그림 올리기 ---- */
+static void frame(int i, int x, int y, int w, int h, const uint8_t *px, int64_t n) {
+    if (i < 0 || i > 1 || w < 1 || h < 1 || w > 4000 || h > 4000 || n != (int64_t)w * h * 4) return;
+    EnterCriticalSection(&surf_mu);
+    if (surf[i].w != w || surf[i].h != h) {
+        if (surf[i].dc) { DeleteDC(surf[i].dc); DeleteObject(surf[i].bmp); }
+        BITMAPINFO b = {.bmiHeader = {sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB}};
+        surf[i].dc = CreateCompatibleDC(0);
+        surf[i].bmp = CreateDIBSection(surf[i].dc, &b, DIB_RGB_COLORS, &surf[i].bits, 0, 0);
+        SelectObject(surf[i].dc, surf[i].bmp);
+        surf[i].w = w; surf[i].h = h;
+    }
+    if (surf[i].bits) {
+        memcpy(surf[i].bits, px, (size_t)n);
+        POINT at = {x, y}, zero = {0, 0}; SIZE sz = {w, h};
+        BLENDFUNCTION f = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        UpdateLayeredWindow(win[i], 0, &at, &sz, surf[i].dc, &zero, 0, &f, ULW_ALPHA);
+        if (!IsWindowVisible(win[i])) ShowWindowAsync(win[i], SW_SHOWNOACTIVATE);
+    }
+    LeaveCriticalSection(&surf_mu);
+}
+/* 글자를 그려 진하기(0~255)만 돌려준다. 색과 모양은 Jubo가 입힌다. */
+static void text_mask(Vec *out, int size, int width, int bold, const char *s, int64_t n) {
+    wchar_t *w = wide(s, n);
+    HDC dc = CreateCompatibleDC(0);
+    HFONT f = CreateFontW(-size, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Malgun Gothic");
+    HGDIOBJ of = SelectObject(dc, f);
+    RECT r = {0, 0, width, 0};
+    UINT fl = DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL | DT_EXPANDTABS;
+    DrawTextW(dc, w, -1, &r, fl | DT_CALCRECT);
+    int W = min(max((int)r.right, 1), width), H = min(max((int)r.bottom, 1), 12000);
+    BITMAPINFO b = {.bmiHeader = {sizeof(BITMAPINFOHEADER), W, -H, 1, 32, BI_RGB}};
+    uint8_t *bits = 0;
+    HBITMAP bm = CreateDIBSection(dc, &b, DIB_RGB_COLORS, (void **)&bits, 0, 0);
+    char h[64]; int k = snprintf(h, sizeof h, "%d %d\n", W, H);
+    out->data = 0; out->len = out->cap = 0;
+    jubo_grow(out, k + (int64_t)W * H, 1);
+    memcpy(out->data, h, (size_t)k);
+    memset(out->data + k, 0, (size_t)W * (size_t)H);
+    out->len = k + (int64_t)W * H;
+    if (bm) {
+        HGDIOBJ ob = SelectObject(dc, bm);
+        SetTextColor(dc, RGB(255, 255, 255)); SetBkMode(dc, TRANSPARENT);
+        RECT q = {0, 0, W, H};
+        DrawTextW(dc, w, -1, &q, fl);
+        GdiFlush();
+        for (int64_t i = 0; i < (int64_t)W * H; i++) out->data[k + i] = bits[i * 4 + 1];
+        SelectObject(dc, ob); DeleteObject(bm);
+    }
+    SelectObject(dc, of); DeleteObject(f); DeleteDC(dc); free(w);
+}
+
+/* ---- 파일과 비밀 ---- */
+static wchar_t *place(const char *name, int64_t n) {
+    static wchar_t dir[MAX_PATH];
+    if (!dir[0]) {
+        wchar_t *base = 0;
+        SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, 0, &base);
+        _snwprintf(dir, MAX_PATH - 1, L"%ls\\Qopilot", base ? base : L".");
+        CoTaskMemFree(base);
+        CreateDirectoryW(dir, 0);
+    }
+    wchar_t *w = wide(name, n), *p = calloc(MAX_PATH * 2, sizeof *p);
+    for (wchar_t *c = w; *c; c++) if (*c == '\\' || *c == '/' || *c == ':') *c = '_';
+    _snwprintf(p, MAX_PATH * 2 - 1, L"%ls\\%ls", dir, w);
+    free(w);
+    return p;
+}
+static void *load(const char *name, int64_t n, DWORD *size) {
+    wchar_t *p = place(name, n);
+    HANDLE f = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0);
+    free(p);
+    *size = 0;
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    DWORD k = GetFileSize(f, 0);
+    if (k > (1u << 24)) k = 0;
+    void *b = malloc(k + 1);
+    ReadFile(f, b, k, size, 0);
+    CloseHandle(f);
+    return b;
+}
+static void store(const char *name, int64_t n, const void *d, DWORD dn) {
+    wchar_t *p = place(name, n);
+    wchar_t tmp[MAX_PATH * 2 + 8];
+    _snwprintf(tmp, MAX_PATH * 2 + 7, L"%ls.new", p);
+    HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD k = 0; BOOL ok = WriteFile(f, d, dn, &k, 0) && k == dn;
+        CloseHandle(f);
+        if (ok) MoveFileExW(tmp, p, MOVEFILE_REPLACE_EXISTING);
+    }
+    free(p);
+}
+static void drop(const char *name, int64_t n) { wchar_t *p = place(name, n); DeleteFileW(p); free(p); }
+
+/* ---- HTTPS ---- */
+typedef struct { int id; char *text; size_t n; } Job;
+static DWORD WINAPI http_run(void *p) {
+    Job *j = p;
+    char *body = strstr(j->text, "\n\n"), *line = strchr(j->text, '\n');
+    char *out = 0; size_t on = 0; DWORD status = 0;
+    HINTERNET s = 0, c = 0, r = 0;
+    if (!body || !line) goto done;
+    size_t bn = j->n - (size_t)(body + 2 - j->text);
+    *body = 0; *line = 0;
+    char *url = strchr(j->text, ' ');
+    if (!url) goto done;
+    *url++ = 0;
+    wchar_t *wu = wide(url, (int64_t)strlen(url)), *wm = wide(j->text, (int64_t)strlen(j->text));
+    wchar_t host[256] = {0};
+    URL_COMPONENTS u = {.dwStructSize = sizeof u, .lpszHostName = host, .dwHostNameLength = 255, .dwUrlPathLength = 1, .dwExtraInfoLength = 1};
+    if (!WinHttpCrackUrl(wu, 0, 0, &u)) goto done;
+    BOOL tls = u.nScheme == INTERNET_SCHEME_HTTPS;
+#ifndef QOPILOT_DEV
+    if (!tls) goto done;
+#endif
+    s = WinHttpOpen(L"Qopilot/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, 0, 0, 0);
+    if (!s) s = WinHttpOpen(L"Qopilot/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 0, 0, 0);
+    if (!s) goto done;
+    WinHttpSetTimeouts(s, 10000, 10000, 30000, 60000);
+    c = WinHttpConnect(s, host, u.nPort, 0);
+    if (c) r = WinHttpOpenRequest(c, wm, u.lpszUrlPath, 0, 0, 0, tls ? WINHTTP_FLAG_SECURE : 0);
+    if (!r) goto done;
+    if (line + 1 < body) {
+        for (char *h = line + 1; h && *h;) {
+            char *e = strchr(h, '\n');
+            if (e) *e = 0;
+            wchar_t *w = wide(h, (int64_t)strlen(h));
+            WinHttpAddRequestHeaders(r, w, (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+            free(w);
+            h = e ? e + 1 : 0;
+        }
+    }
+    if (WinHttpSendRequest(r, 0, 0, bn ? body + 2 : 0, (DWORD)bn, (DWORD)bn, 0) && WinHttpReceiveResponse(r, 0)) {
+        DWORD k = sizeof status;
+        WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, 0, &status, &k, 0);
+        for (;;) {
+            DWORD got = 0;
+            char *q = realloc(out, on + 65536);
+            if (!q) break;
+            out = q;
+            if (!WinHttpReadData(r, out + on, 65536, &got)) { status = 0; break; }
+            if (!got) break;
+            on += got;
+            if (on > (8u << 20)) break;
+        }
+    }
+done:
+    if (r) WinHttpCloseHandle(r);
+    if (c) WinHttpCloseHandle(c);
+    if (s) WinHttpCloseHandle(s);
+    char h[64]; snprintf(h, sizeof h, "http %d %lu\n", j->id, status);
+    emit2(0, h, out, on);
+    SecureZeroMemory(j->text, j->n);
+    free(out); free(j->text); free(j);
+    return 0;
+}
+
+/* ---- 깃허브 코파일럿 CLI ---- */
+static int find_copilot(wchar_t *out) {
+    static const wchar_t *spots[] = {L"%LOCALAPPDATA%\\Microsoft\\WinGet\\Links\\copilot.exe", L"%ProgramFiles%\\WinGet\\Links\\copilot.exe", L"%APPDATA%\\npm\\copilot.cmd"};
+    wchar_t *f;
+    /* 현재 폴더는 찾지 않는다. 남이 둔 copilot.exe를 실행하지 않기 위해서다. */
+    wchar_t *path = calloc(32768, sizeof *path);
+    GetEnvironmentVariableW(L"PATH", path, 32767);
+    int ok = SearchPathW(path, L"copilot.exe", 0, MAX_PATH, out, &f) || SearchPathW(path, L"copilot.cmd", 0, MAX_PATH, out, &f);
+    free(path);
+    for (int i = 0; !ok && i < 3; i++) { ExpandEnvironmentStringsW(spots[i], out, MAX_PATH); ok = GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES; }
+    return ok;
+}
+static void command(wchar_t *cmd, size_t n, const wchar_t *exe, const wchar_t *args) {
+    size_t k = wcslen(exe);
+    if (k > 4 && !_wcsicmp(exe + k - 4, L".cmd")) _snwprintf(cmd, n, L"cmd.exe /d /s /c \"\"%ls\" %ls\"", exe, args);
+    else _snwprintf(cmd, n, L"\"%ls\" %ls", exe, args);
+    cmd[n - 1] = 0;
+}
+typedef struct { HANDLE h; char *b; DWORD n; } Feed;
+static DWORD WINAPI feed(void *p) { Feed *f = p; DWORD k; WriteFile(f->h, f->b, f->n, &k, 0); CloseHandle(f->h); return 0; }
+static DWORD WINAPI killer(void *p) { HANDLE *h = p; if (WaitForSingleObject(h[0], 120000) == WAIT_TIMEOUT) TerminateJobObject(h[1], 124); return 0; }
+static DWORD WINAPI copilot_run(void *p) {
+    Job *j = p;
+    wchar_t exe[MAX_PATH], cmd[2048];
+    char *out = 0; size_t on = 0; DWORD rc = (DWORD)-1;
+    if (find_copilot(exe)) {
+        /* 묻고 답하기만 시킨다. 파일, 명령, 인터넷 도구는 전부 막는다. 질문은 명령줄이 아니라 표준 입력으로 준다. */
+        command(cmd, 2048, exe, L"-s --no-ask-user --no-color --no-custom-instructions --disable-builtin-mcps --available-tools= --deny-tool=shell --deny-tool=write --deny-tool=read --deny-tool=url --deny-tool=memory");
+        SECURITY_ATTRIBUTES sa = {sizeof sa, 0, TRUE};
+        HANDLE ir, iw, or_, ow;
+        CreatePipe(&ir, &iw, &sa, 0); CreatePipe(&or_, &ow, &sa, 0);
+        SetHandleInformation(iw, HANDLE_FLAG_INHERIT, 0); SetHandleInformation(or_, HANDLE_FLAG_INHERIT, 0);
+        STARTUPINFOW si = {.cb = sizeof si, .dwFlags = STARTF_USESTDHANDLES, .hStdInput = ir, .hStdOutput = ow, .hStdError = ow};
+        PROCESS_INFORMATION pi = {0};
+        wchar_t *dir = place("empty", 5);
+        CreateDirectoryW(dir, 0);
+        HANDLE job = CreateJobObjectW(0, 0);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = {.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li);
+        BOOL ok = CreateProcessW(0, cmd, 0, 0, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, 0, dir, &si, &pi);
+        free(dir);
+        CloseHandle(ir); CloseHandle(ow);
+        if (ok) {
+            AssignProcessToJobObject(job, pi.hProcess);
+            ResumeThread(pi.hThread);
+            Feed f = {iw, j->text, (DWORD)j->n};
+            HANDLE hs[2] = {pi.hProcess, job};
+            HANDLE t1 = CreateThread(0, 0, feed, &f, 0, 0), t2 = CreateThread(0, 0, killer, hs, 0, 0);
+            for (;;) {
+                char *q = realloc(out, on + 65536); DWORD got = 0;
+                if (!q) break;
+                out = q;
+                if (!ReadFile(or_, out + on, 65536, &got, 0) || !got) break;
+                on += got;
+                if (on > (4u << 20)) { TerminateJobObject(job, 125); break; }
+            }
+            WaitForSingleObject(t2, INFINITE); WaitForSingleObject(t1, 2000);
+            GetExitCodeProcess(pi.hProcess, &rc);
+            CloseHandle(t1); CloseHandle(t2); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        } else CloseHandle(iw);
+        CloseHandle(or_); CloseHandle(job);
+    }
+    char h[64]; snprintf(h, sizeof h, "copilot %d %d\n", j->id, (int)rc);
+    emit2(0, h, out, on);
+    free(out); free(j->text); free(j);
+    return 0;
+}
+static void copilot_login(void) {
+    wchar_t exe[MAX_PATH], cmd[2048];
+    if (!find_copilot(exe)) { emit("copilot 0 -1\n"); return; }
+    STARTUPINFOW si = {.cb = sizeof si}; PROCESS_INFORMATION pi;
+    command(cmd, 2048, exe, L"login");
+    if (CreateProcessW(0, cmd, 0, 0, FALSE, CREATE_NEW_CONSOLE, 0, 0, &si, &pi)) { CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+}
+
+/* ---- 마이크: 16kHz 한 채널, 0.1초씩 ---- */
+static volatile LONG mic_on, mic_gen;
+static DWORD WINAPI mic_run(void *p) {
+    LONG gen = (LONG)(intptr_t)p;
+    enum { N = 6, B = 3200 };
+    static char tag[] = "pcm\n";
+    HANDLE ev = CreateEventW(0, 0, 0, 0);
+    WAVEFORMATEX f = {WAVE_FORMAT_PCM, 1, 16000, 32000, 2, 16, 0};
+    HWAVEIN w = 0; WAVEHDR h[N] = {0}; char *mem = malloc(N * B);
+    if (waveInOpen(&w, WAVE_MAPPER, &f, (DWORD_PTR)ev, 0, CALLBACK_EVENT)) { emit("nomic\n"); goto out; }
+    for (int i = 0; i < N; i++) { h[i].lpData = mem + i * B; h[i].dwBufferLength = B; waveInPrepareHeader(w, &h[i], sizeof h[i]); waveInAddBuffer(w, &h[i], sizeof h[i]); }
+    waveInStart(w);
+    int i = 0, quiet = 0;
+    while (mic_on && mic_gen == gen) {
+        if (WaitForSingleObject(ev, 500) == WAIT_TIMEOUT && ++quiet > 8) { emit("nomic\n"); break; }
+        while (mic_gen == gen && (h[i].dwFlags & WHDR_DONE)) {
+            quiet = 0;
+            emit2(0, tag, h[i].lpData, h[i].dwBytesRecorded);
+            h[i].dwFlags &= ~(DWORD)WHDR_DONE;
+            waveInAddBuffer(w, &h[i], sizeof h[i]);
+            i = (i + 1) % N;
+        }
+    }
+    waveInReset(w);
+    for (i = 0; i < N; i++) waveInUnprepareHeader(w, &h[i], sizeof h[i]);
+    waveInClose(w);
+out:
+    free(mem); CloseHandle(ev);
+    return 0;
+}
+
+/* ---- 목소리 ---- */
+static HANDLE say_ev;
+static CRITICAL_SECTION say_mu;
+static wchar_t *say_text;
+static int say_gen;
+static DWORD WINAPI say_run(void *p) {
+    (void)p;
+    CoInitializeEx(0, COINIT_MULTITHREADED);
+    ISpVoice *v = 0;
+    CoCreateInstance(&CLSID_Voice, 0, CLSCTX_ALL, &IID_Voice, (void **)&v);
+    for (;;) {
+        WaitForSingleObject(say_ev, INFINITE);
+        for (;;) {
+            EnterCriticalSection(&say_mu);
+            wchar_t *t = say_text; int gen = say_gen;
+            say_text = 0;
+            LeaveCriticalSection(&say_mu);
+            if (!t) break;
+            if (v && *t && SUCCEEDED(ISpVoice_Speak(v, t, SPF_ASYNC | SPF_IS_XML | SPF_PURGEBEFORESPEAK, 0))) {
+                while (ISpVoice_WaitUntilDone(v, 60) == S_FALSE)
+                    if (gen != say_gen) { ISpVoice_Speak(v, L"", SPF_ASYNC | SPF_PURGEBEFORESPEAK, 0); break; }
+            }
+            if (*t && gen == say_gen) emit("spoke\n");
+            free(t);
+        }
+    }
+    return 0;
+}
+
+/* ---- 시작 ---- */
+static const wchar_t RUN[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static void begin(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    inst = GetModuleHandleW(0);
+#ifndef QOPILOT_DEV
+    SetDllDirectoryW(L"");
+#endif
+    CreateMutexW(0, FALSE, L"Local\\QopilotOnlyOne");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND h = FindWindowW(L"QopilotPet", L"Qopilot");
+        if (h) PostMessageW(h, WM_HELLO, 0, 0);
+        ExitProcess(0);
+    }
+    InitializeCriticalSection(&mu); InitializeCriticalSection(&surf_mu); InitializeCriticalSection(&say_mu);
+    wake = CreateEventW(0, 0, 0, 0); ready = CreateEventW(0, 0, 0, 0); say_ev = CreateEventW(0, 0, 0, 0);
+    /* Jubo가 멈추면 이유가 여기 남는다. */
+    wchar_t *log = place("error.txt", 9);
+    _wfreopen(log, L"w", stderr);
+    free(log);
+    CloseHandle(CreateThread(0, 0, gui, 0, 0, 0));
+    WaitForSingleObject(ready, INFINITE);
+    CloseHandle(CreateThread(0, 0, say_run, 0, 0, 0));
+}
+static int is(const char *p, int64_t n, const char *name, int64_t *rest) {
+    int64_t k = (int64_t)strlen(name);
+    if (n < k || memcmp(p, name, (size_t)k)) return 0;
+    *rest = k;
+    return 1;
+}
+/* "12/-3/..." 에서 숫자를 차례로 꺼낸다. */
+static int nums(const char *p, int64_t n, int *v, int want, int64_t *used) {
+    int64_t i = 0; int k = 0;
+    while (k < want) {
+        int neg = i < n && p[i] == '-'; long long x = 0; int any = 0;
+        i += neg;
+        while (i < n && p[i] >= '0' && p[i] <= '9' && x < 100000000) { x = x * 10 + p[i++] - '0'; any = 1; }
+        if (!any) return 0;
+        v[k++] = (int)(neg ? -x : x);
+        if (i < n && p[i] == '/') i++;
+    }
+    if (used) *used = i;
+    return 1;
+}
+static void job(LPTHREAD_START_ROUTINE f, int id, const uint8_t *d, int64_t n) {
+    Job *j = malloc(sizeof *j);
+    j->id = id; j->n = (size_t)n; j->text = malloc((size_t)n + 1);
+    memcpy(j->text, d, (size_t)n); j->text[n] = 0;
+    HANDLE t = CreateThread(0, 0, f, j, 0, 0);
+    if (t) CloseHandle(t); else { free(j->text); free(j); }
+}
+
+void __wrap_jubo_read_file(Vec *out, const uint8_t *p8, int64_t n, int32_t line) {
+    const char *p = (const char *)p8; int64_t k, u; int v[4];
+    if (n < 3 || memcmp(p, "qo:", 3)) { __real_jubo_read_file(out, p8, n, line); return; }
+    begin();
+    p += 3; n -= 3;
+    give(out, 0, 0);
+    if (is(p, n, "wait/", &k)) {
+        if (!nums(p + k, n - k, v, 1, 0)) return;
+        ULONGLONG end = GetTickCount64() + (ULONGLONG)max(v[0], 0);
+        for (;;) {
+            EnterCriticalSection(&mu);
+            Ev *e = head;
+            if (e) { head = e->next; if (!head) tail = 0; }
+            LeaveCriticalSection(&mu);
+            if (e) { give(out, e->b, (int64_t)e->n); free(e); return; }
+            ULONGLONG now = GetTickCount64();
+            if (now >= end) return;
+            WaitForSingleObject(wake, (DWORD)(end - now));
+        }
+    }
+    if (is(p, n, "text/", &k)) { if (nums(p + k, n - k, v, 3, &u)) text_mask(out, v[0], v[1], v[2], p + k + u, n - k - u); return; }
+    if (is(p, n, "file/", &k)) { DWORD s; void *b = load(p + k, n - k, &s); if (b) give(out, b, s); free(b); return; }
+    if (is(p, n, "secret/", &k)) {
+        DWORD s; void *b = load(p + k, n - k, &s);
+        DATA_BLOB in = {s, b}, o = {0};
+        if (b && s && CryptUnprotectData(&in, 0, 0, 0, 0, CRYPTPROTECT_UI_FORBIDDEN, &o)) { give(out, o.pbData, o.cbData); SecureZeroMemory(o.pbData, o.cbData); LocalFree(o.pbData); }
+        free(b);
+        return;
+    }
+    if (is(p, n, "screen/", &k)) {
+        if (!nums(p + k, n - k, v, 2, 0)) return;
+        POINT at = {v[0], v[1]}, c = {0};
+        GetCursorPos(&c);
+        HMONITOR m = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi = {.cbSize = sizeof mi};
+        GetMonitorInfoW(m, &mi);
+        static HRESULT (WINAPI *dpi_of)(HMONITOR, int, UINT *, UINT *); static int tried;
+        if (!tried) { tried = 1; HMODULE sh = LoadLibraryExW(L"shcore.dll", 0, LOAD_LIBRARY_SEARCH_SYSTEM32); if (sh) dpi_of = (void *)GetProcAddress(sh, "GetDpiForMonitor"); }
+        UINT dx = 96, dy = 96;
+        if (dpi_of) dpi_of(m, 0, &dx, &dy);
+        static QUERY_USER_NOTIFICATION_STATE q = QUNS_ACCEPTS_NOTIFICATIONS; static ULONGLONG last;
+        if (GetTickCount64() - last > 1000) { last = GetTickCount64(); SHQueryUserNotificationState(&q); }
+        int full = q == QUNS_BUSY || q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE;
+        char b[200]; int z = snprintf(b, sizeof b, "%ld %ld %u %ld %ld %ld %ld %d", c.x, c.y, dx, mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom, full);
+        give(out, b, z);
+        return;
+    }
+    if (is(p, n, "time", &k)) {
+        static const char *d[] = {"일", "월", "화", "수", "목", "금", "토"};
+        SYSTEMTIME t; GetLocalTime(&t);
+        char b[100]; int z = snprintf(b, sizeof b, "%d %d %d %d %d %s", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, d[t.wDayOfWeek % 7]);
+        give(out, b, z);
+        return;
+    }
+    if (is(p, n, "autostart", &k)) { DWORD s = 0; if (!RegGetValueW(HKEY_CURRENT_USER, RUN, L"Qopilot", RRF_RT_REG_SZ, 0, 0, &s)) give(out, "1", 1); return; }
+#ifdef QOPILOT_DEV
+    if (is(p, n, "env/", &k)) { char *b = calloc((size_t)(n - k) + 1, 1); memcpy(b, p + k, (size_t)(n - k)); char *e = getenv(b); if (e) give(out, e, (int64_t)strlen(e)); free(b); return; }
+#endif
+}
+
+void __wrap_jubo_write_file(const uint8_t *p8, int64_t n, const uint8_t *d, int64_t dn, int32_t line) {
+    const char *p = (const char *)p8; int64_t k; int v[5];
+    if (n < 3 || memcmp(p, "qo:", 3)) { __real_jubo_write_file(p8, n, d, dn, line); return; }
+    begin();
+    p += 3; n -= 3;
+    if (is(p, n, "frame/", &k)) { if (nums(p + k, n - k, v, 5, 0)) frame(v[0], v[1], v[2], v[3], v[4], d, dn); }
+    else if (is(p, n, "move/", &k)) { if (nums(p + k, n - k, v, 3, 0) && v[0] >= 0 && v[0] < 2) SetWindowPos(win[v[0]], 0, v[1], v[2], 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS); }
+    else if (is(p, n, "hide/", &k)) { if (nums(p + k, n - k, v, 1, 0) && v[0] >= 0 && v[0] < 2) ShowWindowAsync(win[v[0]], SW_HIDE); }
+    else if (is(p, n, "file/", &k)) store(p + k, n - k, d, (DWORD)dn);
+    else if (is(p, n, "secret/", &k)) {
+        if (!dn) { drop(p + k, n - k); return; }
+        DATA_BLOB in = {(DWORD)dn, (BYTE *)d}, o = {0};
+        if (CryptProtectData(&in, L"Qopilot", 0, 0, 0, CRYPTPROTECT_UI_FORBIDDEN, &o)) { store(p + k, n - k, o.pbData, o.cbData); LocalFree(o.pbData); }
+    }
+    else if (is(p, n, "ask/", &k)) {
+        if (!nums(p + k, n - k, v, 3, 0)) return;
+        Ask *a = malloc(sizeof *a);
+        a->x = v[0]; a->y = v[1]; a->secret = v[2]; a->hint = wide((const char *)d, dn);
+        PostMessageW(ask, WM_ASK, 0, (LPARAM)a);
+    }
+    else if (is(p, n, "askoff", &k)) PostMessageW(ask, WM_ASKOFF, 0, 0);
+    else if (is(p, n, "voicetype", &k)) PostMessageW(ask, WM_VOICETYPE, 0, 0);
+    else if (is(p, n, "menu", &k)) { char *t = malloc((size_t)dn + 1); memcpy(t, d, (size_t)dn); t[dn] = 0; PostMessageW(win[0], WM_MENU, 0, (LPARAM)t); }
+    else if (is(p, n, "tip", &k)) PostMessageW(win[0], WM_TIP, 0, (LPARAM)wide((const char *)d, dn));
+    else if (is(p, n, "http/", &k)) { if (nums(p + k, n - k, v, 1, 0)) job(http_run, v[0], d, dn); }
+    else if (is(p, n, "copilot/", &k)) { if (nums(p + k, n - k, v, 1, 0)) job(copilot_run, v[0], d, dn); }
+    else if (is(p, n, "login", &k)) copilot_login();
+    else if (is(p, n, "mic", &k)) {
+        LONG g = InterlockedIncrement(&mic_gen);
+        mic_on = dn > 0 && d[0] == '1';
+        if (mic_on) { HANDLE t = CreateThread(0, 0, mic_run, (void *)(intptr_t)g, 0, 0); if (t) CloseHandle(t); }
+    }
+    else if (is(p, n, "say", &k)) {
+        EnterCriticalSection(&say_mu);
+        free(say_text); say_text = wide((const char *)d, dn); say_gen++;
+        LeaveCriticalSection(&say_mu);
+        SetEvent(say_ev);
+    }
+    else if (is(p, n, "open", &k)) {
+        int64_t z; const char *u = (const char *)d;
+        if (!is(u, dn, "https://", &z) && !is(u, dn, "microsoft-edge://?ux=copilot", &z)) return;
+        wchar_t *w = wide(u, dn);
+        ShellExecuteW(0, L"open", w, 0, 0, SW_SHOWNORMAL);
+        free(w);
+    }
+    else if (is(p, n, "clip", &k)) {
+        wchar_t *w = wide((const char *)d, dn); size_t z = (wcslen(w) + 1) * sizeof *w;
+        HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, z);
+        if (g) {
+            memcpy(GlobalLock(g), w, z); GlobalUnlock(g);
+            if (OpenClipboard(0)) { EmptyClipboard(); if (!SetClipboardData(CF_UNICODETEXT, g)) GlobalFree(g); CloseClipboard(); } else GlobalFree(g);
+        }
+        free(w);
+    }
+    else if (is(p, n, "autostart", &k)) {
+        if (dn && d[0] == '1') {
+            wchar_t me[MAX_PATH], q[MAX_PATH + 4];
+            GetModuleFileNameW(0, me, MAX_PATH);
+            _snwprintf(q, MAX_PATH + 3, L"\"%ls\"", me);
+            RegSetKeyValueW(HKEY_CURRENT_USER, RUN, L"Qopilot", REG_SZ, q, (DWORD)((wcslen(q) + 1) * sizeof *q));
+        } else RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, L"Qopilot");
+    }
+    else if (is(p, n, "quit", &k)) { tray(NIM_DELETE, 0); ExitProcess(0); }
+}

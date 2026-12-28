@@ -1,0 +1,83 @@
+// 말풍선. 글자 진하기는 장치에서 받고 모양과 색은 여기서 만든다.
+use m
+use draw
+
+struct Mask { w: i64, h: i64, at: i64, raw: str }
+struct Bubble { mask: Mask, w: i64, h: i64, body: i64, tip: i64, scroll: i64, view: i64, ratio: f64 }
+
+fn measure(text: str, dpi: f64) -> Mask {
+    let raw = read_file("qo:text/{(15.0 * dpi) as i64}/{(290.0 * dpi) as i64}/0/{text}")
+    var v = [0, 0]
+    var k = 0
+    var i = 0
+    while i < len(raw) && raw[i] != '\n' {
+        if raw[i] == ' ' { k = 1 } else { v[k] = v[k] * 10 + raw[i] as i64 - 48 }
+        i += 1
+    }
+    return Mask { w: max(v[0], 1), h: max(v[1], 1), at: i + 1, raw: raw }
+}
+fn make(text: str, dpi: f64) -> Bubble {
+    let mk = measure(text, dpi)
+    let pad = (16.0 * dpi) as i64
+    let view = min(mk.h, (230.0 * dpi) as i64)
+    let w = max(mk.w, (30.0 * dpi) as i64) + pad * 2
+    let body = view + (22.0 * dpi) as i64
+    return Bubble { mask: mk, w: w, h: body + (12.0 * dpi) as i64, body: body, tip: 0, scroll: 0, view: view, ratio: dpi }
+}
+fn roll(mut b: Bubble, by: i64) -> bool {
+    let was = b.scroll
+    b.scroll = max(0, min(b.scroll + by, b.mask.h - b.view))
+    return b.scroll != was
+}
+fn _box(x: f64, y: f64, w: f64, h: f64, r: f64) -> f64 {
+    let qx = abs(x - w * 0.5) - w * 0.5 + r
+    let qy = abs(y - h * 0.5) - h * 0.5 + r
+    let ox = max(qx, 0.0)
+    let oy = max(qy, 0.0)
+    return sqrt(ox * ox + oy * oy) + min(max(qx, qy), 0.0) - r
+}
+// tip: 꼬리가 나오는 가로 위치
+fn paint(b: Bubble, line: m.V3, mut out: str) {
+    let edge = 2.0 * b.ratio
+    let pad_x = (b.w - max(b.mask.w, 1)) / 2
+    let pad_y = (b.body - b.view) / 2
+    let tip = b.tip as f64
+    let long = (b.h - b.body) as f64
+    let more = b.mask.h > b.view
+    var px = [0 as u32; b.w * b.h]
+    par for i in 0..len(px) {
+        let ix = i % b.w
+        let iy = i / b.w
+        let x = ix as f64 + 0.5
+        let y = iy as f64 + 0.5
+        var d = _box(x - 1.0, y - 1.0, b.w as f64 - 2.0, b.body as f64 - 2.0, min(18.0 * b.ratio, b.body as f64 * 0.5 - 1.0))
+        // 꼬리: 아래로 좁아지는 세모
+        let down = y - (b.body as f64 - 4.0 * b.ratio)
+        if down > 0.0 {
+            let half = 9.0 * b.ratio * (1.0 - down / (long + 2.0 * b.ratio))
+            d = min(d, max((abs(x - tip) - half) * 0.8, 0.0 - down))
+        }
+        let cover = m.clamp(0.5 - d, 0.0, 1.0)
+        if cover > 0.0 {
+            var c = m.mix(m.v(1.0, 0.995, 0.98), line, m.clamp(d + edge + 0.5, 0.0, 1.0))
+            let tx = ix - pad_x
+            let ty = iy - pad_y
+            if tx >= 0 && ty >= 0 && tx < b.mask.w && ty < b.view {
+                let ink = b.mask.raw[b.mask.at + (ty + b.scroll) * b.mask.w + tx] as f64 / 255.0
+                c = m.mix(c, m.rgb(0x2a2036), ink)
+            }
+            if more {
+                // 넘겨 볼 글이 있으면 오른쪽에 막대
+                let bar = b.view as f64 / b.mask.h as f64 * b.view as f64
+                let top = pad_y as f64 + b.scroll as f64 / b.mask.h as f64 * b.view as f64
+                if abs(x - (b.w as f64 - 8.0 * b.ratio)) < 1.6 * b.ratio && y > top && y < top + bar { c = m.mix(c, line, 0.45) }
+            }
+            let a = (cover * 255.0) as i64
+            let r = (m.clamp(c.x, 0.0, 1.0) * a as f64) as i64
+            let g = (m.clamp(c.y, 0.0, 1.0) * a as f64) as i64
+            let u = (m.clamp(c.z, 0.0, 1.0) * a as f64) as i64
+            px[i] = (a << 24 | r << 16 | g << 8 | u) as u32
+        }
+    }
+    draw.to_bytes(px, mut out)
+}

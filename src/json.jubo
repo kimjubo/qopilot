@@ -1,0 +1,156 @@
+// JSON 읽고 쓰기. 남이 보낸 글이 깨져 있어도 멈추지 않고 None을 준다.
+fn quote(s: str) -> str {
+    var o = "\""
+    for b in s {
+        if b == '"' { o += "\\\"" }
+        else if b == '\\' { o += "\\\\" }
+        else if b == '\n' { o += "\\n" }
+        else if b < 32 { o += " " }
+        else { push(mut o, b) }
+    }
+    o += "\""
+    return o
+}
+fn _at(s: str, i: i64) -> u8 { if i >= 0 && i < len(s) { return s[i] }; return 0 }
+fn _ws(s: str, from: i64) -> i64 {
+    var i = from
+    while i < len(s) && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t') { i += 1 }
+    return i
+}
+fn _text_end(s: str, from: i64) -> i64 {
+    var i = from + 1
+    while i < len(s) {
+        if s[i] == '\\' { i += 2 } else if s[i] == '"' { return i + 1 } else { i += 1 }
+    }
+    return -1
+}
+// 값 하나를 건너뛴 자리. 깨졌으면 -1.
+fn _skip(s: str, from: i64) -> i64 {
+    let i = _ws(s, from)
+    let c = _at(s, i)
+    if c == '"' { return _text_end(s, i) }
+    if c == '{' || c == '[' {
+        var deep = 0
+        var k = i
+        while k < len(s) {
+            let b = s[k]
+            if b == '"' {
+                k = _text_end(s, k)
+                if k < 0 { return -1 }
+                continue
+            }
+            if b == '{' || b == '[' { deep += 1 }
+            if b == '}' || b == ']' { deep -= 1; if deep == 0 { return k + 1 } }
+            k += 1
+        }
+        return -1
+    }
+    var k = i
+    while k < len(s) && s[k] != ',' && s[k] != '}' && s[k] != ']' && s[k] > 32 { k += 1 }
+    if k == i { return -1 }
+    return k
+}
+fn _hex(s: str, i: i64) -> i64 {
+    var v = 0
+    for k in i..i + 4 {
+        let c = _at(s, k) as i64
+        if c >= '0' && c <= '9' { v = v * 16 + c - 48 }
+        else if c >= 'a' && c <= 'f' { v = v * 16 + c - 87 }
+        else if c >= 'A' && c <= 'F' { v = v * 16 + c - 55 }
+        else { return -1 }
+    }
+    return v
+}
+fn put_char(mut o: str, c: i64) {
+    if c < 128 { push(mut o, c as u8) }
+    else if c < 2048 { push(mut o, (192 | c >> 6) as u8); push(mut o, (128 | c & 63) as u8) }
+    else if c < 65536 { push(mut o, (224 | c >> 12) as u8); push(mut o, (128 | c >> 6 & 63) as u8); push(mut o, (128 | c & 63) as u8) }
+    else { push(mut o, (240 | c >> 18 & 7) as u8); push(mut o, (128 | c >> 12 & 63) as u8); push(mut o, (128 | c >> 6 & 63) as u8); push(mut o, (128 | c & 63) as u8) }
+}
+fn _plain(s: str, from: i64, to: i64) -> str {
+    var o = ""
+    var i = from + 1
+    while i < to - 1 {
+        if s[i] != '\\' { push(mut o, s[i]); i += 1; continue }
+        let c = _at(s, i + 1)
+        i += 2
+        if c == 'n' { o += "\n" } else if c == 't' { o += " " } else if c == 'r' || c == 'b' || c == 'f' { continue }
+        else if c == 'u' {
+            var v = _hex(s, i)
+            i += 4
+            if v >= 0xD800 && v < 0xDC00 && _at(s, i) == '\\' && _at(s, i + 1) == 'u' {
+                let w = _hex(s, i + 2)
+                if w >= 0xDC00 && w < 0xE000 { v = 0x10000 + (v - 0xD800) * 1024 + w - 0xDC00; i += 6 }
+            }
+            if v >= 32 && !(v >= 0xD800 && v < 0xE000) || v == 10 { put_char(mut o, v) }
+        }
+        else if c != 0 { push(mut o, c) }
+    }
+    return o
+}
+fn _digits(s: str) -> i64 {
+    var v = 0
+    if len(s) == 0 || len(s) > 6 { return -1 }
+    for b in s { if b < '0' || b > '9' { return -1 }; v = v * 10 + b as i64 - 48 }
+    return v
+}
+// 길을 따라가 값을 찾는다. 배열은 번호를 글로 적는다: ["candidates", "0", "content"]
+fn get(s: str, path: [str]) -> Option<str> {
+    var i = _ws(s, 0)
+    for want in path {
+        let open = _at(s, i)
+        if open != '{' && open != '[' { return Option.None }
+        i = _ws(s, i + 1)
+        var n = 0
+        let goal = _digits(want)
+        var found = false
+        while !found {
+            let c = _at(s, i)
+            if c == 0 || c == '}' || c == ']' { return Option.None }
+            if open == '{' {
+                let e = _skip(s, i)
+                if c != '"' || e < 0 { return Option.None }
+                let key = _plain(s, i, e)
+                i = _ws(s, e)
+                if _at(s, i) != ':' { return Option.None }
+                i = _ws(s, i + 1)
+                found = key == want
+            } else { found = n == goal }
+            if !found {
+                i = _skip(s, i)
+                if i < 0 { return Option.None }
+                i = _ws(s, i)
+                if _at(s, i) == ',' { i = _ws(s, i + 1) }
+                n += 1
+            }
+        }
+    }
+    let e = _skip(s, i)
+    if e < 0 || e > len(s) { return Option.None }
+    if s[i] == '"' { return Option.Some(_plain(s, i, e)) }
+    return Option.Some(substr(s, i, e))
+}
+
+test "꺼내기" {
+    let s = "{{ \"a\" : [1, {{\"b\":\"가\\n\\uAC00\\ud83d\\ude00\\\"\"}}], \"c\": true, \"d\\\"}}\": [] }}"
+    assert(or(get(s, ["a", "1", "b"]), "") == "가\n가😀\"")
+    assert(or(get(s, ["a", "0"]), "") == "1" && or(get(s, ["c"]), "") == "true")
+    assert(!is_some(get(s, ["a", "2"])) && !is_some(get(s, ["x"])) && !is_some(get(s, ["c", "0"])))
+}
+test "왕복" {
+    let s = "따옴표 \" 역슬래시 \\ 줄\n끝 {{}}"
+    assert(or(get("[" + quote(s) + "]", ["0"]), "") == s)
+}
+test "깨진 글" {
+    let s = "{{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"안녕 \\u00e9 \\\\ \"}}]}}}}]}}"
+    let path = ["candidates", "0", "content", "parts", "0", "text"]
+    assert(is_some(get(s, path)))
+    // 어디서 잘려도, 어느 글자가 바뀌어도 멈추지 않아야 한다.
+    for i in 0..len(s) { let g = get(substr(s, 0, i), path); assert(!is_some(g) || true) }
+    for i in 0..len(s) {
+        for c in ["\"", "\\", "{{", "}}", "[", "]", ",", ":", "u", " "] {
+            let g = get(substr(s, 0, i) + c + substr(s, i + 1, len(s)), path)
+            assert(is_some(g) || true)
+        }
+    }
+}

@@ -1,0 +1,649 @@
+// Qopilot: 바탕화면에 사는 다섯 친구. 여기서 사건을 받아 몸, 말풍선, 대화를 잇는다.
+use m
+use animals
+use draw
+use pet
+use bubble
+use sound
+use chat
+use json
+
+const TEXT = 1       // 글로 물음
+const VOICE = 2      // 말로 물음(제미나이가 바로 답함)
+const DICTATE = 3    // 받아쓰기만(답은 코파일럿이 함)
+
+struct App {
+    who: i64, body: animals.Animal, mesh: draw.Mesh, art: draw.Canvas, pet: pet.Pet, room: pet.Room,
+    ai: i64, size: i64, speak: bool, follow: bool, roam: bool, hidden: bool, key: str, model: str, base: str,
+    bub: [bubble.Bubble], bub_text: str, bub_act: str, bub_until: f64, bub_buf: str, bub_x: i64, bub_y: i64, bub_new: bool,
+    ask: bool, ask_key: bool, ask_at: f64,
+    down: bool, drag: bool, sx: f64, sy: f64, gx: f64, gy: f64, mx: f64, my: f64, mt: f64, turns: i64, way: f64,
+    job: i64, waiting: bool, why: i64, sent: str, question: str, held: str,
+    log: [chat.Turn], answer: str, spoken: bool, by_voice: bool,
+    hearing: bool, ear: sound.Ear, full: bool, quit: bool,
+}
+
+fn load_config() -> Map<str, str> {
+    var out: Map<str, str> = map()
+    let s = read_file("qo:file/config.txt")
+    var from = 0
+    var eq = -1
+    for i in 0..len(s) + 1 {
+        if i == len(s) || s[i] == '\n' {
+            if eq > from { out[substr(s, from, eq)] = chat.trim(substr(s, eq + 1, i)) }
+            from = i + 1
+            eq = -1
+        } else if s[i] == '=' && eq < 0 { eq = i }
+    }
+    return out
+}
+// 사람이 고쳐서 이상한 값이 들어 있어도 멈추지 않는다.
+fn pick(c: Map<str, str>, name: str, other: i64, top: i64) -> i64 {
+    let s = get_or(c, name, "")
+    if len(s) != 1 || s[0] < '0' || s[0] > '9' { return other }
+    let v = s[0] as i64 - 48
+    if v > top { return other }
+    return v
+}
+fn bit(b: bool) -> i64 { if b { return 1 }; return 0 }
+fn save_config(a: App) {
+    write_file("qo:file/config.txt", "who={a.who}\nai={a.ai}\nsize={a.size}\nspeak={bit(a.speak)}\nfollow={bit(a.follow)}\nroam={bit(a.roam)}\n")
+}
+
+fn split(s: str, by: u8) -> [str] {
+    var out: [str] = []
+    var from = 0
+    for i, b in s { if b == by { push(mut out, substr(s, from, i)); from = i + 1 } }
+    push(mut out, substr(s, from, len(s)))
+    return out
+}
+fn number(a: [str], i: i64) -> i64 {
+    if i >= len(a) || len(a[i]) == 0 || len(a[i]) > 15 { return 0 }
+    for k, b in a[i] { if !(b >= '0' && b <= '9' || k == 0 && b == '-' && len(a[i]) > 1) { return 0 } }
+    return parse_int(a[i])
+}
+fn now_text() -> str {
+    let t = split(read_file("qo:time"), ' ')
+    if len(t) < 6 { return "모름" }
+    return "{t[0]}년 {t[1]}월 {t[2]}일 {t[5]}요일 {t[3]}시 {t[4]}분"
+}
+
+// ---- 말풍선 ----
+fn say_box(mut a: App, text: str, act: str, stay: f64) {
+    clear(mut a.bub)
+    push(mut a.bub, bubble.make(chat.cut(text, 6000), a.room.ratio))
+    a.bub_text = clone(text)
+    a.bub_act = clone(act)
+    a.bub_until = clock() + stay
+    a.bub_new = true
+}
+fn shut_box(mut a: App) {
+    if len(a.bub) > 0 { clear(mut a.bub); write_file("qo:hide/1", "") }
+    a.bub_act = ""
+}
+fn read_time(s: str) -> f64 { return 4.0 + chat.letters(s) as f64 * 0.13 }
+fn show_box(mut a: App) {
+    if len(a.bub) == 0 { return }
+    let r = a.room
+    let w = a.bub[0].w
+    let h = a.bub[0].h
+    var top = a.pet.y - r.side * 0.87
+    if a.ask { top -= 56.0 * r.ratio }
+    let x = m.clamp(a.pet.x - w as f64 * 0.5, r.l + 6.0, max(r.l + 6.0, r.r - w as f64 - 6.0)) as i64
+    let y = max(r.t + 4.0, top - h as f64) as i64
+    let tip = m.clamp(a.pet.x - x as f64, 26.0 * r.ratio, w as f64 - 26.0 * r.ratio) as i64
+    if a.bub_new || tip != a.bub[0].tip {
+        a.bub[0].tip = tip
+        bubble.paint(a.bub[0], a.body.line, mut a.bub_buf)
+        write_file("qo:frame/1/{x}/{y}/{w}/{h}", a.bub_buf)
+        a.bub_new = false
+    } else if x != a.bub_x || y != a.bub_y { write_file("qo:move/1/{x}/{y}", "") }
+    a.bub_x = x
+    a.bub_y = y
+}
+
+// ---- 몸 ----
+fn free_to_move(a: App) -> bool { return a.pet.mode != pet.HELD && a.pet.mode != pet.FALL && a.pet.mode != pet.HOP }
+fn act(mut a: App, mode: i64, left: f64) { if free_to_move(a) { pet.set(mut a.pet, mode, left) } }
+fn become(mut a: App, who: i64) {
+    a.who = who
+    a.body = animals.make(who)
+    a.mesh = draw.build(a.body)
+    a.pet.squash = 0.3
+    save_config(a)
+    say_box(mut a, "안녕! 난 {a.body.kind} {a.body.name}.", "", 3.5)
+    write_file("qo:tip", "Qopilot - {a.body.name}")
+    act(mut a, pet.WAVE, 2.0)
+}
+fn come(mut a: App) {
+    a.hidden = false
+    close_ask(mut a)
+    let c = a.room.cx
+    if a.roam && free_to_move(a) { pet.walk_to(mut a.pet, m.clamp(c, a.room.l + a.room.side * 0.3, a.room.r - a.room.side * 0.3)) }
+    else { act(mut a, pet.WAVE, 2.0) }
+}
+
+// ---- 말하기 ----
+fn hush(mut a: App) { if a.spoken { a.spoken = false; write_file("qo:say", "") } }
+fn xml(s: str) -> str {
+    var o = ""
+    for b in s { if b == '<' || b == '>' || b == '&' { o += " " } else { push(mut o, b) } }
+    return o
+}
+fn talk(mut a: App, text: str) {
+    hush(mut a)
+    say_box(mut a, text, "", read_time(text))
+    let least = min(chat.letters(text) as f64 * 0.07, 7.0)
+    var hold = least
+    if a.speak {
+        let pitch = [4, 2, 6, 0, 7]
+        write_file("qo:say", "<lang langid=\"412\"><rate speed=\"1\"><pitch middle=\"{pitch[a.who]}\">" + xml(chat.cut(text, 1500)) + "</pitch></rate></lang>")
+        a.spoken = true
+        hold = 90.0
+        a.bub_until = clock() + 100.0
+    }
+    act(mut a, pet.TALK, hold)
+}
+fn talk_done(mut a: App) {
+    a.spoken = false
+    a.bub_until = clock() + read_time(a.bub_text) * 0.6
+    if a.pet.mode == pet.TALK { pet.set(mut a.pet, pet.IDLE, 3.0) }
+    if a.by_voice && a.follow && !a.hearing && !a.waiting { listen(mut a) }
+}
+
+// ---- 대화 ----
+fn start_wait(mut a: App) {
+    a.waiting = true
+    act(mut a, pet.THINK, 0.0)
+    say_box(mut a, "생각 중...", "", 130.0)
+}
+fn send_gemini(mut a: App) {
+    a.job += 1
+    var at = "https://generativelanguage.googleapis.com"
+    if len(a.base) > 0 { at = clone(a.base) }
+    write_file("qo:http/{a.job}", "POST {at}/v1beta/models/{a.model}:generateContent\nContent-Type: application/json\nx-goog-api-key: {a.key}\n\n" + a.sent)
+}
+fn persona(a: App) -> str { return chat.persona(a.body.name, a.body.kind, now_text()) }
+fn need_key(mut a: App) {
+    say_box(mut a, "제미나이 키가 필요해. 나를 누르면 발급 페이지를 열고 입력칸을 띄울게. 구글 계정만 있으면 돼.", "key", 40.0)
+    act(mut a, pet.WAVE, 2.0)
+}
+fn question(mut a: App, text: str) {
+    hush(mut a)
+    a.question = clone(text)
+    if a.ai == chat.MICROSOFT {
+        write_file("qo:open", chat.web_url(text))
+        say_box(mut a, "코파일럿 창에 물어봤어. 답은 그 창에 나와.", "", 6.0)
+        act(mut a, pet.HAPPY, 2.0)
+        return
+    }
+    if a.ai == chat.GITHUB {
+        a.job += 1
+        a.why = TEXT
+        write_file("qo:copilot/{a.job}", chat.copilot_body(persona(a), a.log, text))
+        start_wait(mut a)
+        return
+    }
+    if len(a.key) == 0 { a.held = clone(text); need_key(mut a); return }
+    a.why = TEXT
+    a.sent = chat.gemini_body(persona(a), a.log, text, "", false)
+    send_gemini(mut a)
+    start_wait(mut a)
+}
+fn remember(mut a: App, me: str, it: str) {
+    push(mut a.log, chat.Turn { me: true, text: chat.cut(me, 4000) })
+    push(mut a.log, chat.Turn { me: false, text: chat.cut(it, 4000) })
+    if len(a.log) > 20 {
+        var keep: [chat.Turn] = []
+        for i, t in a.log { if i >= len(a.log) - 20 { push(mut keep, clone(t)) } }
+        a.log = keep
+    }
+    a.answer = clone(it)
+}
+fn heard(mut a: App, text: str) {
+    let t = chat.trim(text)
+    if len(t) == 0 { return }
+    if !obey(mut a, chat.command(t)) { question(mut a, t) }
+}
+fn on_http(mut a: App, id: i64, status: i64, body: str) {
+    if !a.waiting || id != a.job { return }
+    if status == 404 && a.model != "gemini-3.8-flash" {
+        // 별명이 사라졌을 때를 위한 예비 모델
+        a.model = "gemini-3.8-flash"
+        send_gemini(mut a)
+        return
+    }
+    a.waiting = false
+    if a.pet.mode == pet.THINK { pet.set(mut a.pet, pet.IDLE, 2.0) }
+    var got: Option<chat.Reply> = Option.None
+    if status == 200 { got = chat.gemini_reply(body) }
+    match got {
+        None => {
+            let e = chat.gemini_error(status, body)
+            var press = ""
+            if chat.has_text(e, "키가 안 맞아") { press = "key" }
+            say_box(mut a, e, press, 15.0)
+        }
+        Some(r) => {
+            if a.why != TEXT && len(r.heard) == 0 { say_box(mut a, "잘 못 들었어. 다시 말해 줘.", "", 5.0); return }
+            if a.why == DICTATE { heard(mut a, r.heard); return }
+            if a.why == VOICE && obey(mut a, chat.command(r.heard)) { return }
+            var me = clone(a.question)
+            if a.why == VOICE { me = clone(r.heard) }
+            var it = clone(r.text)
+            if len(it) == 0 { it = "응." }
+            remember(mut a, me, it)
+            gesture(mut a, r.act)
+            talk(mut a, it)
+        }
+    }
+}
+fn on_copilot(mut a: App, id: i64, code: i64, out: str) {
+    if id != 0 && (!a.waiting || id != a.job) { return }
+    a.waiting = false
+    if a.pet.mode == pet.THINK { pet.set(mut a.pet, pet.IDLE, 2.0) }
+    let text = chat.tidy(out)
+    if code != 0 || len(text) == 0 {
+        let e = chat.copilot_error(code, out)
+        var press = ""
+        if chat.has_text(e, "로그인 창") { press = "login" }
+        say_box(mut a, e, press, 25.0)
+        return
+    }
+    let q = clone(a.question)
+    remember(mut a, q, text)
+    talk(mut a, text)
+}
+fn gesture(mut a: App, name: str) {
+    if name == "jump" { pet.hop(mut a.pet, a.room.ratio) }
+    if name == "dance" { act(mut a, pet.DANCE, 5.0) }
+    if name == "wave" { act(mut a, pet.WAVE, 2.5) }
+    if name == "come" { come(mut a) }
+    if name == "sleep" { act(mut a, pet.SLEEP, 0.0) }
+}
+// 알아들은 명령이면 하고 true.
+fn obey(mut a: App, c: str) -> bool {
+    if len(c) == 0 { return false }
+    if c == "jump" { say_box(mut a, "폴짝!", "", 2.0) }
+    if c == "dance" { say_box(mut a, "둠칫 둠칫", "", 4.0) }
+    if c == "wave" { say_box(mut a, "안녕! 나 {a.body.name}. 뭐 도와줄까?", "", 4.0) }
+    if c == "sleep" { say_box(mut a, "잘게... Zzz", "", 3.0) }
+    if c == "come" { say_box(mut a, "갈게!", "", 2.0) }
+    if c == "wake" { say_box(mut a, "일어났어!", "", 2.0); act(mut a, pet.HAPPY, 1.5) }
+    if c == "time" { say_box(mut a, now_text() + "이야.", "", 6.0) }
+    if c == "hide" { hide(mut a) }
+    if c == "stop" { hush(mut a); shut_box(mut a); act(mut a, pet.IDLE, 3.0) }
+    if c == "bye" { a.quit = true }
+    if c == "ai0" { choose_ai(mut a, chat.GEMINI) }
+    if c == "ai1" { choose_ai(mut a, chat.GITHUB) }
+    if len(c) == 4 && substr(c, 0, 3) == "pet" { become(mut a, c[3] as i64 - 48) }
+    gesture(mut a, c)
+    return true
+}
+fn choose_ai(mut a: App, i: i64) {
+    a.ai = i
+    save_config(a)
+    if i == chat.GEMINI { if len(a.key) == 0 { need_key(mut a) } else { say_box(mut a, "이제 제미나이로 답할게.", "", 4.0) } }
+    if i == chat.GITHUB { say_box(mut a, "이제 깃허브 코파일럿으로 답할게. 코파일럿 CLI 설치와 로그인이 필요해.", "", 8.0) }
+    if i == chat.MICROSOFT { say_box(mut a, "이제 물어보면 마이크로소프트 코파일럿 창을 열게.", "", 6.0) }
+}
+
+// ---- 듣기 ----
+fn listen(mut a: App) {
+    hush(mut a)
+    a.waiting = false
+    if len(a.key) == 0 {
+        // 키가 없으면 윈도우 음성 입력으로 받아쓴다.
+        open_ask(mut a, false)
+        write_file("qo:voicetype", "")
+        say_box(mut a, "윈도우 음성 입력을 켤게. 말하고 나서 엔터를 눌러 줘.", "", 8.0)
+        return
+    }
+    close_ask(mut a)
+    a.ear = sound.ear()
+    a.hearing = true
+    write_file("qo:mic", "1")
+    act(mut a, pet.HEAR, 0.0)
+    say_box(mut a, "듣고 있어. 말해 봐.", "", 60.0)
+}
+fn mic_off(mut a: App) {
+    a.hearing = false
+    write_file("qo:mic", "0")
+    if a.pet.mode == pet.HEAR { pet.set(mut a.pet, pet.IDLE, 2.0) }
+}
+fn send_voice(mut a: App) {
+    mic_off(mut a)
+    let wave = sound.base64(sound.wav(a.ear.pcm))
+    a.ear = sound.ear()
+    a.by_voice = true
+    a.why = VOICE
+    if a.ai != chat.GEMINI { a.why = DICTATE }
+    a.sent = chat.gemini_body(persona(a), a.log, "", wave, a.why == DICTATE)
+    send_gemini(mut a)
+    start_wait(mut a)
+}
+fn on_pcm(mut a: App, bit: str) {
+    if !a.hearing { return }
+    let r = sound.hear(mut a.ear, bit)
+    a.pet.level = min(a.ear.level / 4000.0, 1.0)
+    match r {
+        More => return
+        Done => send_voice(mut a)
+        Nothing => { a.by_voice = false; mic_off(mut a); say_box(mut a, "아무 말도 안 들렸어.", "", 4.0) }
+    }
+}
+
+// ---- 입력칸, 메뉴 ----
+fn open_ask(mut a: App, secret: bool) {
+    a.ask = true
+    a.ask_key = secret
+    a.ask_at = clock()
+    var hint = "{a.body.name}에게 말하기"
+    if secret { hint = "제미나이 API 키 붙여넣기" }
+    let y = (a.pet.y - a.room.side * 0.87 - 50.0 * a.room.ratio) as i64
+    write_file("qo:ask/{a.pet.x as i64}/{y}/{bit(secret)}", hint)
+    if a.pet.mode == pet.WALK || a.pet.mode == pet.SLEEP { pet.set(mut a.pet, pet.IDLE, 5.0) }
+    a.bub_new = true
+}
+fn close_ask(mut a: App) { if a.ask { a.ask = false; write_file("qo:askoff", "") } }
+fn on_ask(mut a: App, text: str) {
+    let t = chat.trim(text)
+    if len(t) == 0 { return }
+    if !a.ask_key {
+        a.by_voice = false
+        close_ask(mut a)
+        heard(mut a, t)
+        return
+    }
+    var good = len(t) >= 20 && len(t) <= 300
+    for b in t { if b <= 32 || b > 126 { good = false } }
+    if !good { say_box(mut a, "키 모양이 아니야. 발급 페이지에서 복사한 글을 그대로 붙여 넣어 줘.", "", 10.0); return }
+    a.key = clone(t)
+    write_file("qo:secret/gemini.key", t)
+    close_ask(mut a)
+    a.ai = chat.GEMINI
+    save_config(a)
+    if len(a.held) > 0 {
+        let q = clone(a.held)
+        a.held = ""
+        question(mut a, q)
+    } else { say_box(mut a, "키를 저장했어. 이 윈도우 계정에서만 풀리게 잠가 뒀어. 이제 말 걸어 줘!", "", 8.0); act(mut a, pet.HAPPY, 2.5) }
+}
+fn hide(mut a: App) {
+    a.hidden = true
+    if a.hearing { mic_off(mut a) }
+    hush(mut a)
+    close_ask(mut a)
+    shut_box(mut a)
+    write_file("qo:hide/0", "")
+}
+fn tick(b: bool) -> str { if b { return "c" }; return "" }
+fn menu(mut a: App) {
+    var s = "1||말로 대화하기\tCtrl+Alt+Q\n2||글로 대화하기\n"
+    var no = ""
+    if len(a.answer) == 0 { no = "x" }
+    s += "3|{no}|마지막 답 다시 보기\n4|{no}|마지막 답 복사\n|-|\n|>|친구 바꾸기\n"
+    for i, n in ["다람쥐 토리", "여우 노을", "고슴도치 뾰미", "부엉이 별부", "토끼 모찌"] { s += "{10 + i}|{tick(i == a.who)}|{n}\n" }
+    s += "|<|\n|>|AI 고르기\n"
+    for i, n in ["제미나이", "깃허브 코파일럿 (여기서 답함)", "마이크로소프트 코파일럿 (창을 엶)"] { s += "{20 + i}|{tick(i == a.ai)}|{n}\n" }
+    s += "|<|\n|>|같이 놀기\n30||점프\n31||춤추기\n32||이리 와\n33||잠자기\n|<|\n|>|크기\n"
+    for i, n in ["작게", "보통", "크게"] { s += "{40 + i}|{tick(i == a.size)}|{n}\n" }
+    s += "|<|\n|>|설정\n50|{tick(a.speak)}|소리 내어 말하기\n51|{tick(a.follow)}|대답한 뒤 이어서 듣기\n52|{tick(a.roam)}|돌아다니기 (끄면 놓은 자리에 있음)\n"
+    s += "53|{tick(read_file("qo:autostart") == "1")}|윈도우 시작할 때 실행\n|-|\n54||제미나이 키 넣기\n"
+    if len(a.key) > 0 { s += "55||제미나이 키 지우기\n" }
+    s += "56||깃허브 코파일럿 로그인\n57||대화 내용 잊기\n|<|\n|-|\n"
+    if a.hidden { s += "60||나타나기\n" } else { s += "60||숨기 (작업 표시줄 아이콘으로)\n" }
+    s += "61||끝내기\n"
+    write_file("qo:menu", s)
+}
+fn on_menu(mut a: App, id: i64) {
+    if id >= 10 && id < 15 { if a.hidden { a.hidden = false }; become(mut a, id - 10) }
+    if id >= 20 && id < 23 { choose_ai(mut a, id - 20) }
+    if id >= 40 && id < 43 { a.size = id - 40; save_config(a) }
+    if id == 1 { a.hidden = false; listen(mut a) }
+    if id == 2 { a.hidden = false; open_ask(mut a, false) }
+    if id == 3 { a.hidden = false; let t = clone(a.answer); say_box(mut a, t, "", read_time(t) + 10.0) }
+    if id == 4 { write_file("qo:clip", a.answer) }
+    if id == 30 { let k = obey(mut a, "jump"); assert(k) }
+    if id == 31 { let k = obey(mut a, "dance"); assert(k) }
+    if id == 32 { let k = obey(mut a, "come"); assert(k) }
+    if id == 33 { let k = obey(mut a, "sleep"); assert(k) }
+    if id == 50 { a.speak = !a.speak; if !a.speak { hush(mut a) }; save_config(a) }
+    if id == 51 { a.follow = !a.follow; save_config(a) }
+    if id == 52 { a.roam = !a.roam; if a.pet.mode == pet.WALK { pet.set(mut a.pet, pet.IDLE, 3.0) }; save_config(a) }
+    if id == 53 { if read_file("qo:autostart") == "1" { write_file("qo:autostart", "0") } else { write_file("qo:autostart", "1") } }
+    if id == 54 { a.hidden = false; ask_key(mut a) }
+    if id == 55 { a.key = ""; write_file("qo:secret/gemini.key", ""); say_box(mut a, "제미나이 키를 지웠어.", "", 4.0) }
+    if id == 56 { write_file("qo:login", "") }
+    if id == 57 { clear(mut a.log); a.answer = ""; say_box(mut a, "다 잊었어. 새로 시작하자.", "", 4.0) }
+    if id == 60 { if a.hidden { come(mut a) } else { hide(mut a) } }
+    if id == 61 { a.quit = true }
+}
+fn ask_key(mut a: App) {
+    write_file("qo:open", "https://aistudio.google.com/apikey")
+    open_ask(mut a, true)
+    say_box(mut a, "열린 페이지에서 API 키를 만들고 복사해서 여기 붙여 넣어 줘. 키는 이 컴퓨터에만 저장해.", "", 180.0)
+}
+
+// ---- 마우스 ----
+fn press_box(mut a: App) -> bool {
+    let what = clone(a.bub_act)
+    if len(what) == 0 { return false }
+    shut_box(mut a)
+    if what == "key" { ask_key(mut a) }
+    if what == "login" { write_file("qo:login", ""); say_box(mut a, "로그인이 끝나면 다시 물어봐 줘.", "", 8.0) }
+    return true
+}
+fn click(mut a: App) {
+    if a.hearing {
+        // 듣는 중에 누르면 거기까지만 듣는다.
+        if a.ear.talk >= 0.25 { send_voice(mut a) } else { a.by_voice = false; mic_off(mut a); shut_box(mut a) }
+        return
+    }
+    if a.waiting {
+        a.waiting = false
+        pet.set(mut a.pet, pet.IDLE, 2.0)
+        say_box(mut a, "알았어, 그만 생각할게.", "", 2.5)
+        return
+    }
+    if a.pet.mode == pet.TALK || a.spoken { a.by_voice = false; hush(mut a); pet.set(mut a.pet, pet.IDLE, 3.0); a.bub_until = clock() + 8.0; return }
+    if press_box(mut a) { return }
+    if a.pet.mode == pet.SLEEP { say_box(mut a, "흐암... 나 불렀어?", "", 3.0); pet.set(mut a.pet, pet.HAPPY, 1.6); return }
+    if !free_to_move(a) { return }
+    let lines = [
+        "도토리보다 네가 좋아!", "꼬리 만질 때는 살살!", "새싹이 간지러워.",
+        "노을 볼 시간이야?", "꼬리 불난 거 아니야.", "헤헤, 불렀어?",
+        "가시 조심! 농담이야.", "나 오늘 반짝이지?", "등 긁어 줄래?",
+        "부엉! 밤새우지 마.", "별 하나 줄까?", "고개 돌리기 볼래?",
+        "말랑말랑하지?", "귀는 한쪽만 접혔어.", "당근 말고 떡 좋아해.",
+    ]
+    let r = pet.luck(mut a.pet)
+    let k = pet.luck(mut a.pet)
+    let line = clone(lines[a.who * 3 + min((r * 3.0) as i64, 2)])
+    say_box(mut a, line, "", 2.8)
+    if k < 0.4 { pet.hop(mut a.pet, a.room.ratio) } else if k < 0.75 { pet.set(mut a.pet, pet.HAPPY, 1.8) } else { pet.set(mut a.pet, pet.WAVE, 1.8) }
+}
+fn on_move(mut a: App, x: f64, y: f64) {
+    if !a.down { return }
+    if !a.drag {
+        if abs(x - a.sx) + abs(y - a.sy) < 6.0 * a.room.ratio { return }
+        a.drag = true
+        a.turns = 0
+        a.way = 0.0
+        close_ask(mut a)
+        pet.set(mut a.pet, pet.HELD, 0.0)
+        a.pet.vx = 0.0
+        a.pet.vy = 0.0
+        a.mt = clock()
+        a.mx = x
+        a.my = y
+    }
+    let now = clock()
+    let dt = max(now - a.mt, 0.004)
+    let k = min(dt * 14.0, 1.0)
+    let dx = x - a.mx
+    a.pet.vx += (dx / dt - a.pet.vx) * k
+    a.pet.vy += ((y - a.my) / dt - a.pet.vy) * k
+    if abs(dx) > 6.0 * a.room.ratio {
+        if dx * a.way < 0.0 { a.turns += 1 }
+        a.way = dx
+    }
+    a.mx = x
+    a.my = y
+    a.mt = now
+    a.pet.x = x + a.gx
+    a.pet.y = y + a.gy
+}
+fn on_up(mut a: App) {
+    if !a.down { return }
+    a.down = false
+    if !a.drag { click(mut a); return }
+    a.drag = false
+    if clock() - a.mt > 0.12 { a.pet.vx = 0.0; a.pet.vy = 0.0 }
+    let top = 2200.0 * a.room.ratio
+    a.pet.vx = m.clamp(a.pet.vx, 0.0 - top, top)
+    a.pet.vy = m.clamp(a.pet.vy, 0.0 - top, top)
+    if a.turns >= 7 { pet.set(mut a.pet, pet.DIZZY, 3.0); a.pet.vx = 0.0; say_box(mut a, "어질어질해...", "", 3.0) }
+    else if a.roam { pet.set(mut a.pet, pet.FALL, 9.0) }
+    else { pet.set(mut a.pet, pet.IDLE, 3.0) }
+}
+
+fn on_event(mut a: App, e: str) {
+    var cut = 0
+    while cut < len(e) && e[cut] != '\n' { cut += 1 }
+    let h = split(substr(e, 0, cut), ' ')
+    let rest = substr(e, min(cut + 1, len(e)), len(e))
+    let on_box = number(h, 1) == 1
+    let x = number(h, 2) as f64
+    let y = number(h, 3) as f64
+    let n = clone(h[0])
+    if n == "pcm" { on_pcm(mut a, rest) }
+    else if n == "move" { if !on_box { on_move(mut a, x, y) } }
+    else if n == "down" {
+        if on_box { return }
+        a.down = true
+        a.drag = false
+        a.sx = x
+        a.sy = y
+        a.gx = a.pet.x - x
+        a.gy = a.pet.y - y
+    }
+    else if n == "up" { if on_box { if !press_box(mut a) { hush(mut a); shut_box(mut a) } } else { on_up(mut a) } }
+    else if n == "double" {
+        if on_box { return }
+        // 첫 번째 누름이 방금 연 입력칸은 두 번째 누름으로 닫지 않는다.
+        if a.ask { if clock() - a.ask_at > 0.8 { close_ask(mut a) } } else if !a.hearing { if len(a.bub_act) == 0 { shut_box(mut a) }; open_ask(mut a, false) }
+    }
+    else if n == "right" { menu(mut a) }
+    else if n == "wheel" {
+        if on_box && len(a.bub) > 0 {
+            let by = (number(h, 4) as f64 * -0.4 * a.room.ratio) as i64
+            if bubble.roll(mut a.bub[0], by) { a.bub_new = true }
+            a.bub_until = max(a.bub_until, clock() + 12.0)
+        }
+    }
+    else if n == "menu" { on_menu(mut a, number(h, 1)) }
+    else if n == "ask" { on_ask(mut a, rest) }
+    else if n == "askoff" { close_ask(mut a) }
+    else if n == "askmic" || n == "hot" { a.hidden = false; if a.hearing { click(mut a) } else { listen(mut a) } }
+    else if n == "http" { on_http(mut a, number(h, 1), number(h, 2), rest) }
+    else if n == "copilot" { on_copilot(mut a, number(h, 1), number(h, 2), rest) }
+    else if n == "nomic" { if a.hearing { a.by_voice = false; mic_off(mut a); say_box(mut a, "마이크를 못 쓰고 있어. 윈도우 설정의 개인 정보 > 마이크에서 데스크톱 앱 허용을 확인해 줘.", "", 15.0) } }
+    else if n == "spoke" {
+        if a.spoken {
+            // 목소리가 없는 컴퓨터에서는 바로 끝나므로 읽을 시간만큼은 입을 움직인다.
+            let least = min(chat.letters(a.bub_text) as f64 * 0.07, 7.0)
+            if a.pet.mode == pet.TALK && a.pet.t < least { a.pet.left = least - a.pet.t } else { talk_done(mut a) }
+        }
+    }
+    else if n == "hello" { come(mut a); say_box(mut a, "나 여기 있어!", "", 3.0) }
+    else if n == "close" { a.quit = true }
+}
+
+fn look_around(mut a: App) {
+    let s = split(read_file("qo:screen/{a.pet.x as i64}/{(a.pet.y - 40.0) as i64}"), ' ')
+    if len(s) < 8 { return }
+    let ratio = m.clamp(number(s, 2) as f64 / 96.0, 1.0, 4.0)
+    let sizes = [150.0, 200.0, 270.0]
+    let r = a.room
+    a.room = pet.Room {
+        l: number(s, 3) as f64, t: number(s, 4) as f64, r: number(s, 5) as f64, b: number(s, 6) as f64,
+        cx: number(s, 0) as f64, cy: number(s, 1) as f64, ratio: r.ratio, side: r.side, free: !a.roam, roam: a.roam && !a.ask && len(a.bub) == 0,
+    }
+    a.full = number(s, 7) == 1
+    if !a.drag {
+        a.room.ratio = ratio
+        let side = (sizes[a.size] * ratio * 0.5) as i64 * 2
+        a.room.side = side as f64
+        if side != a.art.side { a.art = draw.canvas(side) }
+    }
+}
+
+fn main() {
+    let c = load_config()
+    let who = pick(c, "who", 0, 4)
+    let body = animals.make(who)
+    let mesh = draw.build(body)
+    let dev_key = read_file("qo:env/QOPILOT_KEY")
+    var key = read_file("qo:secret/gemini.key")
+    if len(dev_key) > 0 { key = clone(dev_key) }
+    let first = split(read_file("qo:screen/0/0"), ' ')
+    let right = number(first, 5) as f64
+    var seed = 88172645463325252 as u64
+    for b in read_file("qo:time") + str(clock()) { seed = (seed ^ b as u64) *% 1099511628211 }
+    var a = App {
+        who: who, body: body, mesh: mesh, art: draw.canvas(200), pet: pet.born(max(right - 320.0, 200.0), number(first, 4) as f64 + 60.0, seed),
+        room: pet.Room { l: 0.0, t: 0.0, r: 1920.0, b: 1040.0, cx: 0.0, cy: 0.0, ratio: 1.0, side: 200.0, free: false, roam: true },
+        ai: pick(c, "ai", 0, 2), size: pick(c, "size", 1, 2), speak: pick(c, "speak", 1, 1) == 1, follow: pick(c, "follow", 0, 1) == 1, roam: pick(c, "roam", 1, 1) == 1,
+        hidden: false, key: key, model: "gemini-flash-latest", base: read_file("qo:env/QOPILOT_BASE"),
+        bub: [], bub_text: "", bub_act: "", bub_until: 0.0, bub_buf: "", bub_x: 0, bub_y: 0, bub_new: false,
+        ask: false, ask_key: false, ask_at: 0.0,
+        down: false, drag: false, sx: 0.0, sy: 0.0, gx: 0.0, gy: 0.0, mx: 0.0, my: 0.0, mt: 0.0, turns: 0, way: 0.0,
+        job: 0, waiting: false, why: TEXT, sent: "", question: "", held: "",
+        log: [], answer: "", spoken: false, by_voice: false,
+        hearing: false, ear: sound.ear(), full: false, quit: false,
+    }
+    look_around(mut a)
+    write_file("qo:tip", "Qopilot - {a.body.name}")
+    if len(c) == 0 {
+        save_config(a)
+        say_box(mut a, "안녕! 난 {a.body.kind} {a.body.name}. 두 번 누르면 대화, 끌면 이동, 오른쪽 클릭하면 메뉴야. 말로 하려면 Ctrl+Alt+Q!", "", 14.0)
+    } else { say_box(mut a, "나 왔어!", "", 3.0) }
+    var last = clock()
+    var next = last
+    while !a.quit {
+        // 다음 장면을 그릴 때까지 사건을 기다린다.
+        while !a.quit {
+            let gap = max(0.0, next - clock())
+            let e = read_file("qo:wait/{(gap * 1000.0) as i64}")
+            if len(e) > 0 { on_event(mut a, e) }
+            if clock() >= next { break }
+        }
+        let now = clock()
+        let dt = m.clamp(now - last, 0.001, 0.1)
+        last = now
+        look_around(mut a)
+        if (a.hidden || a.full) && !a.drag {
+            write_file("qo:hide/0", "")
+            write_file("qo:hide/1", "")
+            if a.pet.mode == pet.TALK && a.pet.left < 0.0 { talk_done(mut a) }
+            a.bub_new = true
+            next = now + 0.3
+            continue
+        }
+        pet.step(mut a.pet, a.room, dt)
+        if a.pet.mode == pet.IDLE {
+            if a.hearing { pet.set(mut a.pet, pet.HEAR, 0.0) } else if a.waiting { pet.set(mut a.pet, pet.THINK, 0.0) }
+        }
+        if a.pet.mode == pet.TALK && a.pet.left < 0.0 { talk_done(mut a) }
+        if len(a.bub) > 0 && now > a.bub_until && !a.waiting && !a.hearing { shut_box(mut a) }
+        let q = pet.shown(a.pet)
+        draw.render(a.body, a.mesh, q, mut a.art)
+        let s = a.art.side
+        write_file("qo:frame/0/{(a.pet.x - s as f64 * 0.5) as i64}/{(a.pet.y - s as f64 * 0.955) as i64}/{s}/{s}", a.art.bytes)
+        show_box(mut a)
+        next = now + pet.pause(a.pet)
+    }
+    write_file("qo:mic", "0")
+    write_file("qo:quit", "")
+}
