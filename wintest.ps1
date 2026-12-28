@@ -25,7 +25,7 @@ function Shot($n) { $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $m=N
 
 function Ask($t,$n,$w=7){ [W]::Go(); [W]::Btn(2);[W]::Btn(4);Start-Sleep -m 60;[W]::Btn(2);[W]::Btn(4); Start-Sleep 1; [System.Windows.Forms.SendKeys]::SendWait($t); Start-Sleep -m 300; [System.Windows.Forms.SendKeys]::SendWait("{ENTER}"); foreach($i in 1..$w){ Start-Sleep 1; Shot "$n$i" } }
 $d="$env:LOCALAPPDATA/Qopilot"; New-Item -ItemType Directory -Force $d | Out-Null
-Set-Content -NoNewline "$d/config.txt" "who=5`nai=1`nsize=2`nspeak=1`nfollow=0`nroam=0`nchatty=0`n"
+[IO.File]::WriteAllText("$d/config.txt", "who=5`nai=1`nsize=2`nspeak=1`nfollow=0`nroam=0`nchatty=0`n")
 Remove-Item env:GITHUB_TOKEN,env:GH_TOKEN -ErrorAction SilentlyContinue
 $env:COPILOT_PROVIDER_BASE_URL='http://127.0.0.1:8123/v1'; $env:COPILOT_MODEL='m'
 $srv = Start-Process node srv.mjs -PassThru -NoNewWindow
