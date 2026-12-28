@@ -22,25 +22,30 @@ public class W {
 }
 '@
 function Shot($n) { $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $m=New-Object Drawing.Bitmap $b.Width,$b.Height; $g=[Drawing.Graphics]::FromImage($m); $g.CopyFromScreen(0,0,0,0,$b.Size); $m.Save("$pwd/out/$n.png") }
-$q=0; [W]::SHQueryUserNotificationState([ref]$q) | Out-Null; "notification state = $q"
-"session " + (Get-Process -Id $PID).SessionId
-Shot before
-$p = Start-Process ./dist/Qopilot.exe -PassThru
-foreach ($i in 1..6) { Start-Sleep 2; $p.Refresh(); "t=$($i*2) exited=$($p.HasExited) code=$($p.ExitCode) cpu=$($p.TotalProcessorTime)"; if (!$p.HasExited) { [W]::List($p.Id) }; Shot "s$i"; if ($p.HasExited) { break } }
-if (!$p.HasExited) {
- "== click"; [W]::Go(); Start-Sleep -m 200; [W]::Btn(2); [W]::Btn(4); Start-Sleep 1; Shot click; [W]::List($p.Id)
- "== drag"; Start-Sleep 3; [W]::Go(); [W]::Btn(2); foreach($i in 1..15){ [W]::SetCursorPos(300+$i*20,200); Start-Sleep -m 30 }; Shot drag; [W]::List($p.Id); [W]::Btn(4); Start-Sleep 3
- "== double"; [W]::Go(); [W]::Btn(2);[W]::Btn(4);Start-Sleep -m 60;[W]::Btn(2);[W]::Btn(4); Start-Sleep 1; [System.Windows.Forms.SendKeys]::SendWait("dance"); Start-Sleep -m 300; Shot ask; [W]::List($p.Id); [System.Windows.Forms.SendKeys]::SendWait("{ENTER}"); Start-Sleep 2; Shot answer
- "== menu"; Start-Sleep 1; [W]::Go(); [W]::Btn(8); [W]::Btn(16); Start-Sleep 1; Shot menu; [W]::List($p.Id); [W]::Key(27,$false); [W]::Key(27,$true); Start-Sleep 1
- "== hotkey"; [W]::Key(17,$false);[W]::Key(18,$false);[W]::Key(81,$false);[W]::Key(81,$true);[W]::Key(18,$true);[W]::Key(17,$true); Start-Sleep 2; Shot hotkey; [W]::List($p.Id)
- $p.Refresh(); "alive=$(!$p.HasExited) cpu=$($p.TotalProcessorTime)"
- "== second"; $z = Start-Process ./dist/Qopilot.exe -PassThru; Start-Sleep 2; "second exited=$($z.HasExited) code=$($z.ExitCode)"
-}
-$d="$env:LOCALAPPDATA/Qopilot"; Get-ChildItem $d -ErrorAction SilentlyContinue | Format-Table Name,Length
-Get-Content $d/error.txt,$d/config.txt -ErrorAction SilentlyContinue
-"--- events"
-Get-WinEvent -FilterHashtable @{LogName='Application';StartTime=(Get-Date).AddMinutes(-3)} -ErrorAction SilentlyContinue | Where-Object { $_.ProviderName -match 'Application Error|SideBySide|Windows Error' } | Format-List ProviderName,Message
-"--- defender"
-Get-MpComputerStatus -ErrorAction SilentlyContinue | Format-List AMServiceEnabled,RealTimeProtectionEnabled,AntivirusSignatureVersion
-$mp="$env:ProgramFiles/Windows Defender/MpCmdRun.exe"; if (Test-Path $mp) { & $mp -Scan -ScanType 3 -File "$pwd/dist/Qopilot.exe" -DisableRemediation }
+
+function Ask($t,$n,$w=7){ [W]::Go(); [W]::Btn(2);[W]::Btn(4);Start-Sleep -m 60;[W]::Btn(2);[W]::Btn(4); Start-Sleep 1; [System.Windows.Forms.SendKeys]::SendWait($t); Start-Sleep -m 300; [System.Windows.Forms.SendKeys]::SendWait("{ENTER}"); foreach($i in 1..$w){ Start-Sleep 1; Shot "$n$i" } }
+$d="$env:LOCALAPPDATA/Qopilot"; New-Item -ItemType Directory -Force $d | Out-Null
+Set-Content -NoNewline "$d/config.txt" "who=5`nai=1`nsize=2`nspeak=1`nfollow=0`nroam=0`nchatty=0`n"
+Remove-Item env:GITHUB_TOKEN,env:GH_TOKEN -ErrorAction SilentlyContinue
+$env:COPILOT_PROVIDER_BASE_URL='http://127.0.0.1:8123/v1'; $env:COPILOT_MODEL='m'
+$srv = Start-Process node srv.mjs -PassThru -NoNewWindow
+"before: " + (Get-Command copilot -ErrorAction SilentlyContinue).Source
+$p = Start-Process ./dist/Qopilot.exe -PassThru; Start-Sleep 5; Shot start
+Ask "hello" "none" 2
+"== install while running"
+if ($env:HOW -eq 'npm') { npm i -g @github/copilot 2>&1 | Select-Object -Last 2; npm prefix -g }
+else { winget --version; winget install --id GitHub.Copilot -e --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1 | Select-Object -Last 6 }
+"user PATH: " + ([Environment]::GetEnvironmentVariable('Path','User'))
+Get-ChildItem "$env:LOCALAPPDATA/Microsoft/WinGet/Links","$env:APPDATA/npm" -ErrorAction SilentlyContinue | Select-Object -Expand FullName
+Ask "hello" "real" 14
+Get-Content srv.log -ErrorAction SilentlyContinue
+Get-Content $d/speed.txt,$d/error.txt -Encoding utf8 -ErrorAction SilentlyContinue
+"alive=$(!$p.HasExited)"; Stop-Process $p; Start-Sleep 1
+"== no login"
+Remove-Item env:COPILOT_PROVIDER_BASE_URL,env:COPILOT_MODEL
+$p = Start-Process ./dist/Qopilot.exe -PassThru; Start-Sleep 5; Ask "hello" "login" 12
+[W]::Go(); [W]::Btn(2); Start-Sleep -m 80; [W]::Btn(4); Start-Sleep 5; Shot loginwin
+[W]::Go(); [W]::Btn(2); Start-Sleep -m 1500; Shot hold; [W]::Btn(4); Start-Sleep 1; Shot hold2
+Get-Content $d/speed.txt,$d/error.txt -Encoding utf8; "alive=$(!$p.HasExited)"
+Stop-Process $srv,$p -ErrorAction SilentlyContinue
 exit 0

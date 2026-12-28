@@ -7,7 +7,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, windows-2025]
+        include: [{os: windows-2022, how: npm}, {os: windows-2025, how: winget}]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 8
     permissions:
@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: run
         shell: pwsh
+        env: {HOW: '${{ matrix.how }}'}
         run: ./wintest.ps1
       - name: save
         shell: bash
