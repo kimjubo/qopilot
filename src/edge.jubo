@@ -1,0 +1,38 @@
+// 개발용 검사: 다섯 마리를 크게 기울여도 그림이 창 가장자리에서 안 잘리는지 본다. jubo run src/edge.jubo
+use m
+use animals
+use draw
+
+// 양옆과 위 가장자리에 그림이 닿으면 잘린 것이다. 바닥은 발이 닿는 곳이라 안 본다.
+fn cut(c: draw.Canvas) -> i64 {
+    let s = c.side
+    var n = 0
+    for k in 0..s * 9 / 10 {
+        if c.out[0][k] >> 24 > 0 { n += 1 }
+        if c.out[0][k * s] >> 24 > 0 { n += 1 }
+        if c.out[0][k * s + s - 1] >> 24 > 0 { n += 1 }
+    }
+    return n
+}
+fn main() {
+    var c = draw.canvas(100)
+    var bad = 0
+    for i in 0..animals.KINDS {
+        let a = animals.make(i)
+        let g = draw.build(a)
+        for r in [-0.62, 0.0, 0.62] {
+            for k in 0..3 {
+                var q = draw.rest()
+                q.roll = r
+                if k == 0 { q.tall = 1.07; q.arm_l.z = 1.3; q.arm_r.z = 1.3 }
+                if k == 1 { q.yaw = 0.95; q.tail.y = 0.16 }
+                if k == 2 { q.yaw = -0.95; q.tail.z = 0.35; q.arm_l.z = 1.87 }
+                draw.render(a, g, q, mut c)
+                let n = cut(c)
+                if n > 0 { print(a.name, "기울기", r, "자세", k, "잘린 점", n) }
+                bad += n
+            }
+        }
+    }
+    assert(bad == 0)
+}

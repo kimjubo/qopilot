@@ -51,5 +51,5 @@ AI 없이도 되는 말: 점프, 춤춰, 이리 와, 잘자, 일어나, 몇 시�
 - `src/*.jubo`: 전부 Jubo. 3D 모델(`animals`), 그리기(`draw`), 움직임(`pet`), 말풍선(`bubble`), 음성 구간 찾기(`sound`), 대화(`chat`, `json`), 전체 흐름(`main`)
 - `host/host.c`: Jubo에 아직 없는 창, 마이크, 스피커, 네트워크를 이어 주는 층. Jubo의 `read_file("qo:...")`, `write_file("qo:...")`를 받아 윈도우를 부른다. Jubo 컴파일러는 고치지 않았다.
 
-만들기(리눅스): `sudo apt install clang mingw-w64` 후 `JUBO=/경로/jubo-linux ./build.sh`. Jubo 0.2.1 기준.
+만들기(리눅스): `sudo apt install clang lld mingw-w64` 후 `JUBO=/경로/jubo-linux ./build.sh`. Jubo 0.2.1 기준.
 시험: `./test.sh`

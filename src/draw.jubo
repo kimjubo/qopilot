@@ -332,6 +332,15 @@ fn render(a: animals.Animal, g: Mesh, q: Pose, mut c: Canvas) {
         sz[i] = v.z
         nrm[i] = m.turn(cam, m.mix(m.turn(bones[g.b1[i]], g.n[i]), m.turn(bones[g.b0[i]], g.n[i]), w))
     }
+    // 크게 기울면 꼬리나 귀가 창 밖으로 나간다. 나간 만큼만 안쪽으로 민다.
+    let edge = s as f64 * 0.02
+    var lo = s as f64
+    var hi_x = 0.0
+    var top = s as f64
+    for i in 0..count { lo = min(lo, sx[i]); hi_x = max(hi_x, sx[i]); top = min(top, sy[i]) }
+    let dx = max(0.0, edge - lo) - max(0.0, hi_x - (s as f64 - edge))
+    let dy = max(0.0, edge - top)
+    if dx != 0.0 || dy != 0.0 { for i in 0..count { sx[i] += dx; sy[i] += dy } }
     for i in 0..s * s { c.z[i] = FAR; c.tri[i] = -1 }
     let row = s / TILE + 1
     for i in 0..len(c.near) { c.near[i] = false }
