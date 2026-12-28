@@ -31,19 +31,31 @@ $env:COPILOT_PROVIDER_BASE_URL='http://127.0.0.1:8123/v1'; $env:COPILOT_MODEL='m
 $srv = Start-Process node srv.mjs -PassThru -NoNewWindow
 "before: " + (Get-Command copilot -ErrorAction SilentlyContinue).Source
 $p = Start-Process ./dist/Qopilot.exe -PassThru; Start-Sleep 5; Shot start
-Ask "hello" "none" 2
 "== install while running"
 if ($env:HOW -eq 'npm') { npm i -g @github/copilot 2>&1 | Select-Object -Last 2; npm prefix -g }
 else { winget --version; winget install --id GitHub.Copilot -e --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1 | Select-Object -Last 6 }
 "user PATH: " + ([Environment]::GetEnvironmentVariable('Path','User'))
 Get-ChildItem "$env:LOCALAPPDATA/Microsoft/WinGet/Links","$env:APPDATA/npm" -ErrorAction SilentlyContinue | Select-Object -Expand FullName
-Ask "hello" "real" 14
+
+function Time($n,$a,$in){ $c=(Get-Command copilot -ErrorAction SilentlyContinue).Source; $t=[Diagnostics.Stopwatch]::StartNew(); $r = $in | & $c @a 2>&1 | Out-String; "$n $($t.ElapsedMilliseconds)ms rc=$LASTEXITCODE " + $r.Trim().Substring(0,[Math]::Min(150,$r.Trim().Length)) }
+$env:Path += ";$env:LOCALAPPDATA\GitHubCopilotCLI"
+$args1 = '-s --stream on --reasoning-effort low --no-ask-user --no-color --no-custom-instructions --disable-builtin-mcps --available-tools= --deny-tool=shell --deny-tool=write --deny-tool=read --deny-tool=url --deny-tool=memory'.Split(' ')
+Ask "hello" "real" 25
+Get-Content srv.log -ErrorAction SilentlyContinue
+Get-Content $d/speed.txt -Encoding utf8 -ErrorAction SilentlyContinue
+Ask "again" "again" 10
+Get-Content $d/speed.txt -Encoding utf8 -ErrorAction SilentlyContinue
+Time "version" @('--version') ""
+foreach($k in 1..2){ Time "mock" $args1 "hi" }
+$b=$env:COPILOT_PROVIDER_BASE_URL; $m=$env:COPILOT_MODEL; Remove-Item env:COPILOT_PROVIDER_BASE_URL,env:COPILOT_MODEL
+Time "nologin" $args1 "hi"; Time "nologin2" $args1 "hi"
+
 Get-Content srv.log -ErrorAction SilentlyContinue
 Get-Content $d/speed.txt,$d/error.txt -Encoding utf8 -ErrorAction SilentlyContinue
 "alive=$(!$p.HasExited)"; Stop-Process $p; Start-Sleep 1
 "== no login"
 Remove-Item env:COPILOT_PROVIDER_BASE_URL,env:COPILOT_MODEL
-$p = Start-Process ./dist/Qopilot.exe -PassThru; Start-Sleep 5; Ask "hello" "login" 12
+$p = Start-Process ./dist/Qopilot.exe -PassThru; Start-Sleep 5; Ask "hello" "login" 15
 [W]::Go(); [W]::Btn(2); Start-Sleep -m 80; [W]::Btn(4); Start-Sleep 5; Shot loginwin
 [W]::Go(); [W]::Btn(2); Start-Sleep -m 1500; Shot hold; [W]::Btn(4); Start-Sleep 1; Shot hold2
 Get-Content $d/speed.txt,$d/error.txt -Encoding utf8; "alive=$(!$p.HasExited)"
