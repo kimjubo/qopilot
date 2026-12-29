@@ -24,8 +24,8 @@ struct App {
     pet: pet.Pet, room: pet.Room,
     ai: i64, size: i64, speak: bool, follow: bool, roam: bool, hidden: bool, key: str, base: str,
     bub: [bubble.Bubble], bub_text: str, bub_act: str, bub_until: f64, bub_buf: str, bub_x: i64, bub_y: i64, bub_new: bool,
-    git: str, fresh: str, fresh_sha: str, fresh_note: str, up_busy: i64, up_loud: bool, up_show: bool, up_at: f64, up_auto: bool, git_told: bool,   // 업데이트
-    ask: bool, ask_key: bool, ask_git: bool, ask_at: f64,
+    fresh: str, fresh_sha: str, fresh_note: str, up_busy: i64, up_loud: bool, up_show: bool, up_at: f64, up_auto: bool,   // 업데이트
+    ask: bool, ask_key: bool, ask_at: f64,
     down: bool, down_at: f64, drag: bool, sx: f64, sy: f64, gx: f64, gy: f64, mx: f64, my: f64, mt: f64, turns: i64, way: f64,
     raw: str, flow: str, said: i64, flowing: bool, says: i64, spoke: i64, later: str,   // 흘러오는 답과 읽은 데까지
     detour: bool, step: i64, first_voice: i64, first_text: i64, held_mic: bool, t_send: f64, t_first: f64, t_part: f64, t_ask: f64, tick: i64, speed: str,
@@ -60,7 +60,7 @@ fn pick(c: Map<str, str>, name: str, other: i64, top: i64) -> i64 {
 }
 fn bit(b: bool) -> i64 { if b { return 1 }; return 0 }
 fn save_config(a: App) {
-    write_file("qo:file/config.txt", "who={a.who}\nai={a.ai}\nsize={a.size}\nspeak={bit(a.speak)}\nfollow={bit(a.follow)}\nroam={bit(a.roam)}\nchatty={bit(a.chatty)}\nupdate={bit(a.up_auto)}\ngittold={bit(a.git_told)}\n")
+    write_file("qo:file/config.txt", "who={a.who}\nai={a.ai}\nsize={a.size}\nspeak={bit(a.speak)}\nfollow={bit(a.follow)}\nroam={bit(a.roam)}\nchatty={bit(a.chatty)}\nupdate={bit(a.up_auto)}\n")
 }
 
 fn split(s: str, by: u8) -> [str] {
@@ -674,7 +674,6 @@ fn on_pcm(mut a: App, bit: str) {
 fn open_ask(mut a: App, secret: bool) {
     a.ask = true
     a.ask_key = secret
-    a.ask_git = false
     a.ask_at = clock()
     var hint = "{a.name}에게 말하기"
     if secret { hint = "제미나이 API 키 붙여넣기" }
@@ -696,13 +695,6 @@ fn on_ask(mut a: App, text: str) {
     var good = len(t) >= 20 && len(t) <= 300
     for b in t { if b <= 32 || b > 126 { good = false } }
     if !good { say_box(mut a, "키 모양이 아니야. 발급 페이지에서 복사한 글을 그대로 붙여 넣어 줘.", "", 10.0); return }
-    if a.ask_git {
-        a.git = clone(t)
-        write_file("qo:secret/github.key", t)
-        close_ask(mut a)
-        look_update(mut a, true)
-        return
-    }
     a.key = clone(t)
     write_file("qo:secret/gemini.key", t)
     close_ask(mut a)
@@ -738,7 +730,6 @@ fn menu(mut a: App) {
     s += "53|{tick(read_file("qo:autostart") == "1")}|윈도우 시작할 때 실행\n|-|\n54||제미나이 키 넣기\n"
     if len(a.key) > 0 { s += "55||제미나이 키 지우기\n" }
     s += "56||깃허브 코파일럿 로그인\n59||깃허브 코파일럿 설치\n65||깃허브 코파일럿 설정 페이지\n57||대화 내용 잊기\n|-|\n62||업데이트 확인 (지금 {update.VERSION})\n63|{tick(a.up_auto)}|새 버전 알아서 확인하기\n"
-    if len(a.git) > 0 { s += "64||업데이트용 깃허브 토큰 지우기\n" }
     s += "|<|\n|-|\n"
     if a.hidden { s += "60||나타나기\n" } else { s += "60||숨기 (작업 표시줄 아이콘으로)\n" }
     s += "61||끝내기\n"
@@ -780,7 +771,6 @@ fn on_menu(mut a: App, id: i64) {
     if id == 59 { write_file("qo:install", "") }
     if id == 62 { a.hidden = false; look_update(mut a, true) }
     if id == 63 { a.up_auto = !a.up_auto; save_config(a) }
-    if id == 64 { a.git = ""; write_file("qo:secret/github.key", ""); say_box(mut a, "깃허브 토큰을 지웠어.", "", 4.0) }
     if id == 57 { clear(mut a.log); a.answer = ""; say_box(mut a, "다 잊었어. 새로 시작하자.", "", 4.0) }
     if id == 60 { if a.hidden { come(mut a) } else { hide(mut a) } }
     if id == 61 { a.quit = true }
@@ -801,20 +791,14 @@ fn look_update(mut a: App, loud: bool) {
     a.up_busy = 1
     a.up_loud = loud
     if loud { say_box(mut a, "새 버전이 있는지 보고 올게.", "", 30.0) }
-    write_file("qo:http/{CHECK}", update.ask(read_file("qo:env/QOPILOT_UPDATE"), "dist/update.txt", read_file("qo:env/QOPILOT_REF"), a.git))
+    write_file("qo:http/{CHECK}", update.ask(read_file("qo:env/QOPILOT_UPDATE"), "dist/update.txt", read_file("qo:env/QOPILOT_REF")))
 }
 fn take_update(mut a: App) {
     if a.up_busy != 0 || len(a.fresh) == 0 { return }
     a.up_busy = 2
     a.up_loud = true
     say_box(mut a, "{a.fresh} 받는 중이야. 금방 갈아입고 올게.", "", 120.0)
-    write_file("qo:http/{GET}", update.ask(read_file("qo:env/QOPILOT_UPDATE"), "dist/Qopilot.exe", read_file("qo:env/QOPILOT_REF"), a.git))
-}
-fn ask_token(mut a: App) {
-    write_file("qo:open", "https://github.com/settings/personal-access-tokens/new?name=Qopilot&contents=read")
-    open_ask(mut a, true)
-    a.ask_git = true
-    say_box(mut a, "Repository access에서 Only select repositories > qopilot, 권한은 Contents: Read-only만. 만든 토큰을 여기 붙여 넣어 줘.", "", 300.0)
+    write_file("qo:http/{GET}", update.ask(read_file("qo:env/QOPILOT_UPDATE"), "dist/Qopilot.exe", read_file("qo:env/QOPILOT_REF")))
 }
 fn on_update(mut a: App, id: i64, status: i64, body: str) {
     if id == EXAM { if status == 200 { exam_set(mut a, 0, "됨") } else { exam_set(mut a, 0, chat.gemini_error(status, body)) }; return }
@@ -840,14 +824,6 @@ fn on_update(mut a: App, id: i64, status: i64, body: str) {
             }
             None => { if a.up_loud { say_box(mut a, "업데이트 소식을 못 읽었어. 나중에 다시 해 볼게.", "", 6.0) }; return }
         }
-    }
-    // 비공개 저장소는 토큰이 없으면 없다고(404) 답한다. 혼자 확인하다 만난 것은 한 번만 알린다.
-    let locked = status == 401 || status == 404
-    if locked && (a.up_loud || !a.git_told && calm(a)) {
-        if !a.git_told { a.git_told = true; save_config(a) }
-        if len(a.git) == 0 { say_box(mut a, "업데이트를 받으려면 깃허브 읽기 토큰이 한 번 필요해. 저장소가 비공개라서 그래. 나를 누르면 만드는 페이지를 열게.", "git", 25.0) }
-        else { say_box(mut a, "깃허브 토큰이 안 통해. 기한이 지났거나 qopilot 저장소 권한이 빠졌어. 나를 누르면 다시 넣을 수 있어.", "git", 25.0) }
-        return
     }
     if a.up_loud { say_box(mut a, "업데이트를 확인하지 못했어 ({status}). 인터넷을 보고 다시 해 줘.", "", 8.0) }
 }
@@ -883,7 +859,6 @@ fn press_box(mut a: App) -> bool {
     if what == "gemini" { a.ai = chat.GEMINI; save_config(a); ask_key(mut a) }
     if what == "policy" { a.barred = false; write_file("qo:open", POLICY) }
     if what == "login" || what == "install" { a.barred = false }
-    if what == "git" { ask_token(mut a) }
     if what == "update" { take_update(mut a) }
     if what == "install" { write_file("qo:install", ""); say_box(mut a, "설치 창이 끝나면 나한테 다시 물어봐 줘. 그다음엔 로그인만 하면 돼.", "", 20.0) }
     if what == "login" { write_file("qo:login", ""); say_box(mut a, "로그인이 끝나면 다시 물어봐 줘.", "", 8.0) }
@@ -1061,8 +1036,8 @@ fn main() {
         ai: pick(c, "ai", 0, 2), size: pick(c, "size", 1, 2), speak: pick(c, "speak", 1, 1) == 1, follow: pick(c, "follow", 0, 1) == 1, roam: pick(c, "roam", 1, 1) == 1,
         hidden: false, key: key, base: read_file("qo:env/QOPILOT_BASE"),
         bub: [], bub_text: "", bub_act: "", bub_until: 0.0, bub_buf: "", bub_x: 0, bub_y: 0, bub_new: false,
-        git: read_file("qo:secret/github.key"), fresh: "", fresh_sha: "", fresh_note: "", up_busy: 0, up_loud: false, up_show: false, up_at: clock() + 15.0, up_auto: pick(c, "update", 1, 1) == 1, git_told: pick(c, "gittold", 0, 1) == 1,
-        ask: false, ask_key: false, ask_git: false, ask_at: 0.0,
+        fresh: "", fresh_sha: "", fresh_note: "", up_busy: 0, up_loud: false, up_show: false, up_at: clock() + 15.0, up_auto: pick(c, "update", 1, 1) == 1,
+        ask: false, ask_key: false, ask_at: 0.0,
         down: false, down_at: 0.0, drag: false, sx: 0.0, sy: 0.0, gx: 0.0, gy: 0.0, mx: 0.0, my: 0.0, mt: 0.0, turns: 0, way: 0.0,
         raw: "", flow: "", said: 0, flowing: false, says: 0, spoke: 0, later: "",
         detour: false, step: 0, first_voice: 0, first_text: 0, held_mic: false, t_send: 0.0, t_first: 0.0, t_part: 0.0, t_ask: 0.0, tick: 0, speed: "",
@@ -1073,6 +1048,8 @@ fn main() {
         barred: false, note: "", note_act: "", note_told: "", exam: [], exam_at: 0.0,
     }
     label(mut a)
+    // 1.3.0까지 쓰던 깃허브 토큰은 이제 필요 없어서 지운다.
+    write_file("qo:secret/github.key", "")
     look_around(mut a)
     write_file("qo:tip", "Qopilot - {a.name}")
     if len(c) == 0 {

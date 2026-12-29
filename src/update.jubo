@@ -1,5 +1,5 @@
 // 새 버전 찾기. 깃허브 저장소의 dist/update.txt를 읽는다: 첫 줄 버전, 둘째 줄 SHA-256, 셋째 줄부터 바뀐 점.
-const VERSION = "1.3.0"
+const VERSION = "1.3.1"
 
 struct News { version: str, sha: str, note: str }
 
@@ -39,14 +39,13 @@ fn read(s: str) -> Option<News> {
     for b in line[1] { if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return Option.None } }
     return Option.Some(News { version: clone(line[0]), sha: clone(line[1]), note: substr(s, from, len(s)) })
 }
-// name은 저장소 안의 파일. key가 비면 로그인 없이 묻는다(공개 저장소).
-fn ask(host: str, name: str, ref: str, key: str) -> str {
+// name은 저장소 안의 파일. 공개 저장소라 로그인 없이 묻는다.
+fn ask(host: str, name: str, ref: str) -> str {
     var at = clone(host)
     if len(at) == 0 { at = "https://api.github.com" }
     var s = "GET {at}/repos/kimjubo/qopilot/contents/{name}"
     if len(ref) > 0 { s += "?ref={ref}" }
     s += "\nAccept: application/vnd.github.raw+json\nX-GitHub-Api-Version: 2022-11-28"
-    if len(key) > 0 { s += "\nAuthorization: Bearer {key}" }
     return s + "\n\n"
 }
 
@@ -61,6 +60,6 @@ test "소식 읽기" {
     assert(!is_some(read("")) && !is_some(read("1.3.0\n{h}")) && !is_some(read("1.3\n{h}\n")) && !is_some(read("1.3.0\n../x\n")) && !is_some(read("<html>\n<body>\n")))
 }
 test "묻는 글" {
-    assert(ask("", "a/b", "", "") == "GET https://api.github.com/repos/kimjubo/qopilot/contents/a/b\nAccept: application/vnd.github.raw+json\nX-GitHub-Api-Version: 2022-11-28\n\n")
-    assert(ask("http://x", "a", "r", "k") == "GET http://x/repos/kimjubo/qopilot/contents/a?ref=r\nAccept: application/vnd.github.raw+json\nX-GitHub-Api-Version: 2022-11-28\nAuthorization: Bearer k\n\n")
+    assert(ask("", "a/b", "") == "GET https://api.github.com/repos/kimjubo/qopilot/contents/a/b\nAccept: application/vnd.github.raw+json\nX-GitHub-Api-Version: 2022-11-28\n\n")
+    assert(ask("http://x", "a", "r") == "GET http://x/repos/kimjubo/qopilot/contents/a?ref=r\nAccept: application/vnd.github.raw+json\nX-GitHub-Api-Version: 2022-11-28\n\n")
 }
