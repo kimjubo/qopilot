@@ -24,40 +24,31 @@ public class W {
 function Shot($n) { $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $m=New-Object Drawing.Bitmap $b.Width,$b.Height; $g=[Drawing.Graphics]::FromImage($m); $g.CopyFromScreen(0,0,0,0,$b.Size); $m.Save("$pwd/out/$n.png") }
 
 function Ask($t,$n,$w=7){ [W]::Go(); [W]::Btn(2);[W]::Btn(4);Start-Sleep -m 60;[W]::Btn(2);[W]::Btn(4); Start-Sleep 1; [System.Windows.Forms.SendKeys]::SendWait($t); Start-Sleep -m 300; [System.Windows.Forms.SendKeys]::SendWait("{ENTER}"); foreach($i in 1..$w){ Start-Sleep 1; Shot "$n$i" } }
+
 $d="$env:LOCALAPPDATA/Qopilot"; New-Item -ItemType Directory -Force $d | Out-Null
-[IO.File]::WriteAllText("$d/config.txt", "who=5`nai=1`nsize=2`nspeak=1`nfollow=0`nroam=0`nchatty=0`n")
-Remove-Item env:GITHUB_TOKEN,env:GH_TOKEN -ErrorAction SilentlyContinue
-$env:COPILOT_PROVIDER_BASE_URL='http://127.0.0.1:8123/v1'; $env:COPILOT_MODEL='m'
-$srv = Start-Process node srv.mjs -PassThru -NoNewWindow
-"before: " + (Get-Command copilot -ErrorAction SilentlyContinue).Source
-$p = Start-Process ./dist/Qopilot.exe -PassThru; Start-Sleep 5; Shot start
-"== install while running"
-if ($env:HOW -eq 'npm') { npm i -g @github/copilot 2>&1 | Select-Object -Last 2; npm prefix -g }
-else { winget --version; winget install --id GitHub.Copilot -e --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1 | Select-Object -Last 6 }
-"user PATH: " + ([Environment]::GetEnvironmentVariable('Path','User'))
-Get-ChildItem "$env:LOCALAPPDATA/Microsoft/WinGet/Links","$env:APPDATA/npm" -ErrorAction SilentlyContinue | Select-Object -Expand FullName
-
-function Time($n,$a,$in){ $c=(Get-Command copilot -ErrorAction SilentlyContinue).Source; $t=[Diagnostics.Stopwatch]::StartNew(); $r = $in | & $c @a 2>&1 | Out-String; "$n $($t.ElapsedMilliseconds)ms rc=$LASTEXITCODE " + $r.Trim().Substring(0,[Math]::Min(150,$r.Trim().Length)) }
-$env:Path += ";$env:LOCALAPPDATA\GitHubCopilotCLI"
-$args1 = '-s --stream on --reasoning-effort low --no-ask-user --no-color --no-custom-instructions --disable-builtin-mcps --available-tools= --deny-tool=shell --deny-tool=write --deny-tool=read --deny-tool=url --deny-tool=memory'.Split(' ')
-Ask "hello" "real" 25
-Get-Content srv.log -ErrorAction SilentlyContinue
-Get-Content $d/speed.txt -Encoding utf8 -ErrorAction SilentlyContinue
-Ask "again" "again" 10
-Get-Content $d/speed.txt -Encoding utf8 -ErrorAction SilentlyContinue
-Time "version" @('--version') ""
-foreach($k in 1..2){ Time "mock" $args1 "hi" }
-$b=$env:COPILOT_PROVIDER_BASE_URL; $m=$env:COPILOT_MODEL; Remove-Item env:COPILOT_PROVIDER_BASE_URL,env:COPILOT_MODEL
-Time "nologin" $args1 "hi"; Time "nologin2" $args1 "hi"
-
-Get-Content srv.log -ErrorAction SilentlyContinue
-Get-Content $d/speed.txt,$d/error.txt -Encoding utf8 -ErrorAction SilentlyContinue
-"alive=$(!$p.HasExited)"; Stop-Process $p; Start-Sleep 1
-"== no login"
-Remove-Item env:COPILOT_PROVIDER_BASE_URL,env:COPILOT_MODEL
-$p = Start-Process ./dist/Qopilot.exe -PassThru; Start-Sleep 5; Ask "hello" "login" 15
-[W]::Go(); [W]::Btn(2); Start-Sleep -m 80; [W]::Btn(4); Start-Sleep 5; Shot loginwin
-[W]::Go(); [W]::Btn(2); Start-Sleep -m 1500; Shot hold; [W]::Btn(4); Start-Sleep 1; Shot hold2
-Get-Content $d/speed.txt,$d/error.txt -Encoding utf8; "alive=$(!$p.HasExited)"
-Stop-Process $srv,$p -ErrorAction SilentlyContinue
+Add-Type -AssemblyName System.Security
+$k=[Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($env:TOKEN),$null,'CurrentUser')
+$good=(Get-FileHash dist/Qopilot.exe -Algorithm SHA256).Hash
+function Case($name,$ref,$token) {
+ "=== $name"
+ $dir="$pwd/run-$name"; New-Item -ItemType Directory $dir | Out-Null; Copy-Item old.exe "$dir/Qopilot.exe"
+ [IO.File]::WriteAllText("$d/config.txt","who=5`nai=0`nsize=1`nspeak=0`nfollow=0`nroam=0`nchatty=0`n")
+ if ($token) { [IO.File]::WriteAllBytes("$d/github.key",$k) } else { Remove-Item "$d/github.key" -ErrorAction SilentlyContinue }
+ $env:QOPILOT_REF=$ref
+ $p=Start-Process "$dir/Qopilot.exe" -PassThru; Start-Sleep 19; Shot "$name-1"
+ if ($token) {
+  [W]::Go(); Start-Sleep -m 100; [W]::Btn(2); Start-Sleep -m 80; [W]::Btn(4)
+  foreach($i in 1..14){ Start-Sleep -m 700; $p.Refresh(); if ($i -in 2,6,10,14) { Shot "$name-c$i" } }
+ }
+ $p.Refresh(); "old alive=$(!$p.HasExited)"
+ "hash is new=$((Get-FileHash "$dir/Qopilot.exe" -Algorithm SHA256).Hash -eq $good) is old=$((Get-FileHash "$dir/Qopilot.exe" -Algorithm SHA256).Hash -eq (Get-FileHash old.exe -Algorithm SHA256).Hash)"
+ Get-ChildItem $dir | ForEach-Object { "$($_.Name) $($_.Length)" }
+ $r=@(Get-Process Qopilot -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "*run-$name*" }); "running=$($r.Count) " + ($r | ForEach-Object { "pid $($_.Id) v$($_.FileVersion)" })
+ [W]::Key(17,$false);[W]::Key(18,$false);[W]::Key(81,$false);[W]::Key(81,$true);[W]::Key(18,$true);[W]::Key(17,$true); Start-Sleep 2; Shot "$name-hot"
+ Get-Content "$d/config.txt" | Select-String 'git|update'
+ Get-Content "$d/error.txt" -Encoding utf8
+ $r | Stop-Process; Start-Sleep 1
+}
+if ($env:HOW -eq 'npm') { Case 'good' 'wintest' $true; Case 'notoken' 'wintest' $false }
+else { Case 'crash' '8ffca78d2c38160e93f29b349cf0f24d65f50d04' $true; Case 'hash' '4ae06ebd9bd999057394ba537ed74ba5ed74af59' $true; Case 'good' 'wintest' $true }
 exit 0
