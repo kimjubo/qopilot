@@ -341,9 +341,13 @@ static wchar_t *place(const char *name, int64_t n) {
         CoTaskMemFree(base);
         CreateDirectoryW(dir, 0);
     }
+    /* 저장해 둔 목소리만 voice 폴더에 따로 둔다. */
+    const wchar_t *sub = L"";
+    if (n > 6 && !memcmp(name, "voice/", 6)) { sub = L"voice\\"; name += 6; n -= 6; }
     wchar_t *w = wide(name, n), *p = calloc(MAX_PATH * 2, sizeof *p);
     for (wchar_t *c = w; *c; c++) if (*c == '\\' || *c == '/' || *c == ':') *c = '_';
-    _snwprintf(p, MAX_PATH * 2 - 1, L"%ls\\%ls", dir, w);
+    if (*sub) { _snwprintf(p, MAX_PATH * 2 - 1, L"%ls\\voice", dir); CreateDirectoryW(p, 0); }
+    _snwprintf(p, MAX_PATH * 2 - 1, L"%ls\\%ls%ls", dir, sub, w);
     free(w);
     return p;
 }
@@ -388,18 +392,19 @@ static HINTERNET net(void) {
     InterlockedExchange(&lock, 0);
     return s;
 }
-static DWORD WINAPI http_run(void *p) {
-    Job *j = p;
-    char *body = strstr(j->text, "\n\n"), *line = strchr(j->text, '\n');
-    char *out = 0; size_t on = 0; DWORD status = 0;
+/* text를 보내고, 온 만큼 바로 sink에 넘긴다. sink가 0을 주면 그만 받는다. wait는 답을 기다리는 한도(ms, 0이면 보통). */
+typedef int (*Sink)(void *to, const char *p, size_t n, DWORD status);
+static DWORD http_go(char *text, size_t n, int wait, Sink sink, void *to) {
+    char *body = strstr(text, "\n\n"), *line = strchr(text, '\n');
+    DWORD status = 0;
     HINTERNET s = 0, c = 0, r = 0;
     if (!body || !line) goto done;
-    size_t bn = j->n - (size_t)(body + 2 - j->text);
+    size_t bn = n - (size_t)(body + 2 - text);
     *body = 0; *line = 0;
-    char *url = strchr(j->text, ' ');
+    char *url = strchr(text, ' ');
     if (!url) goto done;
     *url++ = 0;
-    wchar_t *wu = wide(url, (int64_t)strlen(url)), *wm = wide(j->text, (int64_t)strlen(j->text));
+    wchar_t *wu = wide(url, (int64_t)strlen(url)), *wm = wide(text, (int64_t)strlen(text));
     wchar_t host[256] = {0};
     URL_COMPONENTS u = {.dwStructSize = sizeof u, .lpszHostName = host, .dwHostNameLength = 255, .dwUrlPathLength = 1, .dwExtraInfoLength = 1};
     if (!WinHttpCrackUrl(wu, 0, 0, &u)) goto done;
@@ -412,6 +417,7 @@ static DWORD WINAPI http_run(void *p) {
     c = WinHttpConnect(s, host, u.nPort, 0);
     if (c) r = WinHttpOpenRequest(c, wm, u.lpszUrlPath, 0, 0, 0, tls ? WINHTTP_FLAG_SECURE : 0);
     if (!r) goto done;
+    if (wait) WinHttpSetTimeouts(r, 5000, 5000, 10000, wait);
     if (line + 1 < body) {
         for (char *h = line + 1; h && *h;) {
             char *e = strchr(h, '\n');
@@ -425,34 +431,43 @@ static DWORD WINAPI http_run(void *p) {
     if (WinHttpSendRequest(r, 0, 0, bn ? body + 2 : 0, (DWORD)bn, (DWORD)bn, 0) && WinHttpReceiveResponse(r, 0)) {
         DWORD k = sizeof status;
         WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, 0, &status, &k, 0);
-        size_t all = 0;
-        for (;;) {
-            /* 온 만큼만 바로 읽는다. 흘려 받기(flow)면 조각마다 넘긴다. */
+        size_t all = 0; char *buf = malloc(65536);
+        while (buf) {
+            /* 온 만큼만 바로 읽는다. */
             DWORD got = 0, have = 0;
             if (!WinHttpQueryDataAvailable(r, &have)) { status = 0; break; }
             if (!have) break;
             if (have > 65536) have = 65536;
-            char *q = realloc(out, on + have);
-            if (!q) break;
-            out = q;
-            if (!WinHttpReadData(r, out + on, have, &got)) { status = 0; break; }
+            if (!WinHttpReadData(r, buf, have, &got)) { status = 0; break; }
             if (!got) break;
-            on += got; all += got;
-            if (j->flow && status == 200) {
-                char h[32]; snprintf(h, sizeof h, "part %d\n", j->id);
-                emit2(0, h, out, on); on = 0;
-            }
-            if (all > (8u << 20)) break;
+            all += got;
+            if (!sink(to, buf, got, status) || all > (16u << 20)) break;
         }
+        free(buf);
     }
 done:
     if (r) WinHttpCloseHandle(r);
     if (c) WinHttpCloseHandle(c);
-    if (!j->id) { free(out); free(j->text); free(j); return 0; }   /* 미리 연결하기 */
-    char h[64]; snprintf(h, sizeof h, "http %d %lu\n", j->id, status);
-    emit2(0, h, out, on);
+    return status;
+}
+typedef struct { Job *j; char *out; size_t on; } Got;
+static int http_sink(void *to, const char *p, size_t n, DWORD status) {
+    Got *g = to;
+    if (g->j->flow && status == 200) { char h[32]; snprintf(h, sizeof h, "part %d\n", g->j->id); emit2(0, h, p, n); return 1; }
+    char *q = realloc(g->out, g->on + n);
+    if (!q) return 0;
+    g->out = q; memcpy(q + g->on, p, n); g->on += n;
+    return 1;
+}
+static DWORD WINAPI http_run(void *p) {
+    Job *j = p; Got g = {j, 0, 0};
+    DWORD status = http_go(j->text, j->n, 0, http_sink, &g);
+    if (j->id) {   /* 0은 미리 연결하기 */
+        char h[64]; snprintf(h, sizeof h, "http %d %lu\n", j->id, status);
+        emit2(0, h, g.out, g.on);
+    }
     SecureZeroMemory(j->text, j->n);
-    free(out); free(j->text); free(j);
+    free(g.out); free(j->text); free(j);
     return 0;
 }
 
@@ -644,34 +659,199 @@ out:
     return 0;
 }
 
-/* ---- 목소리 ---- */
+/* ---- 목소리 ----
+   한 줄(Line)은 읽을 글 하나다. 제미나이가 만든 소리(24kHz 16비트 모노)를 받는 대로 틀고, 못 받으면 윈도우 목소리로 읽는다. */
+enum { TRIES = 4 };
+typedef struct Line {
+    struct Line *next; int gen, silent, full, tries; volatile LONG refs, dead;
+    wchar_t *xml; char *keep, *req[TRIES]; size_t rn[TRIES];
+    CRITICAL_SECTION mu; uint8_t *pcm; size_t n, cap; int rate; volatile int state;   /* 0 받는 중, 1 다 받음, 2 못 받음 */
+    char *row; size_t on; ULONGLONG t0, first;
+} Line;
 static HANDLE say_ev;
 static CRITICAL_SECTION say_mu;
-typedef struct Line { struct Line *next; int gen; wchar_t t[]; } Line;
-static Line *say_line;             /* 읽을 문장 줄 */
+static Line *say_line;             /* 읽을 줄 */
 static volatile int say_cut;       /* 늘어나면 지금 읽던 것도 멈춘다 */
+static void line_free(Line *l) {
+    if (InterlockedDecrement(&l->refs)) return;
+    for (int i = 0; i < l->tries; i++) { SecureZeroMemory(l->req[i], l->rn[i]); free(l->req[i]); }
+    DeleteCriticalSection(&l->mu);
+    free(l->xml); free(l->keep); free(l->pcm); free(l->row); free(l);
+}
+static const char *find(const char *p, size_t n, const char *w) {
+    size_t k = strlen(w);
+    for (size_t i = 0; i + k <= n; i++) if (p[i] == *w && !memcmp(p + i, w, k)) return p + i;
+    return 0;
+}
+static void line_pcm(Line *l, const uint8_t *p, size_t n) {
+    /* WAV로 오면 머리를 뗀다. */
+    if (n > 12 && !memcmp(p, "RIFF", 4)) { const char *d = find((const char *)p, min(n, (size_t)4096), "data"); if (d && (size_t)(d - (const char *)p) + 8 <= n) { n -= (size_t)(d - (const char *)p) + 8; p = (const uint8_t *)d + 8; } }
+    if (!n) return;
+    EnterCriticalSection(&l->mu);
+    if (l->n + n > l->cap) { size_t c = (l->n + n) * 2; uint8_t *q = realloc(l->pcm, c); if (q) { l->pcm = q; l->cap = c; } }
+    if (l->n + n <= l->cap) { memcpy(l->pcm + l->n, p, n); l->n += n; }
+    LeaveCriticalSection(&l->mu);
+    if (!l->first) l->first = GetTickCount64();
+}
+/* 응답 한 줄(data: {...})에서 "data":"base64" 소리만 꺼낸다. 두 가지 API의 모양을 다 받는다. */
+static void line_row(Line *l) {
+    const char *p = l->row, *e = l->row + l->on;
+    /* 끝까지 왔다는 표시가 있을 때만 저장한다. 잘린 소리를 두고두고 쓰지 않기 위해서다. */
+    if (find(p, l->on, "interaction.completed") || find(p, l->on, "\"finishReason\"")) l->full = 1;
+    if (!find(p, l->on, "\"step.delta\"") && !find(p, l->on, "\"inlineData\"")) return;
+    const char *hz = find(p, l->on, "\"sample_rate\"");
+    if (!hz) hz = find(p, l->on, "rate=");
+    if (hz && !l->n) { while (hz < e && (*hz < '0' || *hz > '9')) hz++; int v = 0; while (hz < e && *hz >= '0' && *hz <= '9' && v < 100000) v = v * 10 + *hz++ - '0'; if (v >= 8000 && v <= 48000) l->rate = v; }
+    while ((p = find(p, (size_t)(e - p), "\"data\""))) {
+        p += 6;
+        while (p < e && (*p == ' ' || *p == ':')) p++;
+        if (p >= e || *p != '"') continue;
+        uint8_t *o = malloc((size_t)(e - p)); size_t on = 0; uint32_t v = 0; int k = 0;
+        if (!o) return;
+        for (p++; p < e && *p != '"' && *p != '='; p++) {
+            int c = *p, x;
+            if (c == '\\') { if (p + 1 < e && p[1] == 'u') break; if (p + 1 < e && p[1] != '/') p++; continue; }
+            if (c >= 'A' && c <= 'Z') x = c - 'A'; else if (c >= 'a' && c <= 'z') x = c - 'a' + 26; else if (c >= '0' && c <= '9') x = c - '0' + 52;
+            else if (c == '+' || c == '-') x = 62; else if (c == '/' || c == '_') x = 63; else continue;
+            v = v << 6 | (uint32_t)x;
+            if (++k == 4) { o[on++] = (uint8_t)(v >> 16); o[on++] = (uint8_t)(v >> 8); o[on++] = (uint8_t)v; k = 0; v = 0; }
+        }
+        if (k == 3) { o[on++] = (uint8_t)(v >> 10); o[on++] = (uint8_t)(v >> 2); } else if (k == 2) o[on++] = (uint8_t)(v >> 4);
+        line_pcm(l, o, on);
+        free(o);
+    }
+}
+static int line_sink(void *to, const char *p, size_t n, DWORD status) {
+    Line *l = to;
+    if (l->dead && !*l->keep) return 0;   /* 저장할 소리는 끊겨도 마저 받는다 */
+    if (status != 200) return 1;
+    if (!l->n && GetTickCount64() - l->t0 > 9000) return 0;
+    while (n) {
+        const char *nl = memchr(p, '\n', n); size_t k = nl ? (size_t)(nl - p) : n;
+        char *q = realloc(l->row, l->on + k + 1);
+        if (!q) return 0;
+        l->row = q; memcpy(q + l->on, p, k); l->on += k;
+        if (nl) { line_row(l); l->on = 0; k++; }
+        p += k; n -= k;
+    }
+    return 1;
+}
+/* 소리를 받아 온다. 안 되면 다음 방법으로. 결과: voice <번호> <방법> <상태> <첫 소리 ms>, 다 받으면 fed <번호> <됐나> */
+static DWORD WINAPI line_run(void *p) {
+    Line *l = p; char h[80]; ULONGLONG start = GetTickCount64();
+    for (int i = 0; i < l->tries && !l->n && !l->dead && GetTickCount64() - start < 5000; i++) {
+        l->t0 = GetTickCount64(); l->on = 0;
+        DWORD st = http_go(l->req[i], l->rn[i], 6000, line_sink, l);
+        if (st == 200) line_row(l);
+        snprintf(h, sizeof h, "voice %d %d %lu %d\n", l->gen, i, st, (int)((l->first ? l->first : GetTickCount64()) - l->t0));
+        emit(h);
+        if (st == 200 && l->n && l->full && *l->keep) store(l->keep, (int64_t)strlen(l->keep), l->pcm, (DWORD)l->n);
+    }
+    snprintf(h, sizeof h, "fed %d %d\n", l->gen, l->n > 0);
+    emit(h);
+    l->state = l->n ? 1 : 2;
+    line_free(l);
+    return 0;
+}
+/* 말하는 크기를 입 모양에 맞추라고 알린다. */
+static void loud(int v) { char h[32]; snprintf(h, sizeof h, "loud %d\n", v); emit(h); }
+/* 스피커는 말하는 동안 열어 둔다. 문장마다 열고 닫으면 사이가 빈다. */
+static HWAVEOUT spk; static int spk_rate; static HANDLE spk_ev;
+static void spk_off(void) { if (spk) { waveOutReset(spk); waveOutClose(spk); spk = 0; } }
+static void play(Line *l, int cut) {
+    enum { N = 6, MS = 50, MOST = 48000 / 1000 * MS };
+    static short b[N][MOST];
+    WAVEHDR h[N] = {0}; size_t at = 0; int in = 0, out = 0, q = 0, going = 0;
+    if (!spk_ev) spk_ev = CreateEventW(0, 0, 0, 0);
+    if (spk && spk_rate != l->rate) spk_off();
+    while (cut == say_cut) {
+        int done = l->state; size_t have = l->n - at, step = (size_t)l->rate * MS / 1000 * 2;
+        while (q && (h[out].dwFlags & WHDR_DONE)) { q--; out = (out + 1) % N; if (q) loud((int)h[out].dwUser); }
+        if (!q) going = 0;
+        /* 0.25초치가 모이면 시작한다. 조각이 몰려서 와도 안 끊긴다. */
+        if (!going && (have >= step * 5 || (done && have > 1))) going = 1;
+        if (going && !spk) {
+            WAVEFORMATEX f = {WAVE_FORMAT_PCM, 1, (DWORD)l->rate, (DWORD)l->rate * 2, 2, 16, 0};
+            if (waveOutOpen(&spk, WAVE_MAPPER, &f, (DWORD_PTR)spk_ev, 0, CALLBACK_EVENT)) { spk = 0; break; }
+            spk_rate = l->rate;
+        }
+        while (going && q < N && (have >= step || (done && have > 1))) {
+            size_t k = min(have, step) & ~(size_t)1; double sum = 0;
+            EnterCriticalSection(&l->mu); memcpy(b[in], l->pcm + at, k); LeaveCriticalSection(&l->mu);
+            for (size_t i = 0; i < k / 2; i += 4) sum += (double)b[in][i] * b[in][i];
+            sum /= (double)(k / 8 + 1);
+            /* 크기의 제곱을 0~100으로. 보통 말소리는 50쯤이다. */
+            int v = 0; while (v < 100 && (double)v * v * 6400.0 < sum) v++;
+            if (h[in].dwFlags & WHDR_PREPARED) waveOutUnprepareHeader(spk, &h[in], sizeof h[in]);
+            h[in] = (WAVEHDR){.lpData = (LPSTR)b[in], .dwBufferLength = (DWORD)k, .dwUser = (DWORD_PTR)v};
+            if (waveOutPrepareHeader(spk, &h[in], sizeof h[in]) || waveOutWrite(spk, &h[in], sizeof h[in])) { at = l->n; break; }
+            if (!q) loud(v);
+            in = (in + 1) % N; q++; at += k; have -= k;
+        }
+        if (done && l->n - at < 2 && !q) break;
+        WaitForSingleObject(spk_ev, 15);
+    }
+    if (spk) { if (q) waveOutReset(spk); for (int i = 0; i < N; i++) if (h[i].dwFlags & WHDR_PREPARED) waveOutUnprepareHeader(spk, &h[i], sizeof h[i]); }
+    loud(0);
+}
 static DWORD WINAPI say_run(void *p) {
     (void)p;
     CoInitializeEx(0, COINIT_MULTITHREADED);
     ISpVoice *v = 0;
     CoCreateInstance(&CLSID_Voice, 0, CLSCTX_ALL, &IID_Voice, (void **)&v);
     for (;;) {
-        WaitForSingleObject(say_ev, INFINITE);
+        if (WaitForSingleObject(say_ev, spk ? 3000 : INFINITE) == WAIT_TIMEOUT) { spk_off(); continue; }
         for (;;) {
             EnterCriticalSection(&say_mu);
             Line *l = say_line; int cut = say_cut;
             if (l) say_line = l->next;
             LeaveCriticalSection(&say_mu);
             if (!l) break;
-            if (v && *l->t && SUCCEEDED(ISpVoice_Speak(v, l->t, SPF_ASYNC | SPF_IS_XML, 0))) {
+            while (!l->state && l->n < 2 && cut == say_cut) Sleep(10);
+            if (l->n > 1) play(l, cut);
+            else if (cut == say_cut && v && *l->xml && SUCCEEDED(ISpVoice_Speak(v, l->xml, SPF_ASYNC | SPF_IS_XML, 0))) {
                 while (ISpVoice_WaitUntilDone(v, 30) == S_FALSE)
                     if (cut != say_cut) { ISpVoice_Speak(v, L"", SPF_ASYNC | SPF_PURGEBEFORESPEAK, 0); break; }
             }
-            if (*l->t && cut == say_cut) { char h[32]; snprintf(h, sizeof h, "spoke %d\n", l->gen); emit(h); }
-            free(l);
+            if (!l->silent && cut == say_cut) { char h[32]; snprintf(h, sizeof h, "spoke %d\n", l->gen); emit(h); }
+            l->dead = 1;
+            line_free(l);
         }
     }
     return 0;
+}
+/* 글은 0으로 나뉜다: 윈도우 목소리용 XML, 저장할 이름(없으면 빈 글), 소리를 만들어 달라는 요청들(앞에서부터 해 본다). */
+static void say(int gen, int more, const char *d, int64_t dn) {
+    Line *l = calloc(1, sizeof *l);
+    l->gen = gen; l->silent = !dn; l->refs = 1; l->rate = 24000; l->state = 2;
+    InitializeCriticalSection(&l->mu);
+    const char *e = d + dn; int part = 0;
+    for (const char *p = d; p <= e; part++) {
+        const char *q = p; while (q < e && *q) q++;
+        size_t k = (size_t)(q - p);
+        if (!part) l->xml = wide(p, (int64_t)k);
+        else {
+            char *t = calloc(k + 1, 1); memcpy(t, p, k);
+            if (part == 1) l->keep = t; else if (l->tries < TRIES) { l->rn[l->tries] = k; l->req[l->tries++] = t; } else free(t);
+        }
+        p = q + 1;
+    }
+    if (!l->keep) l->keep = calloc(1, 1);
+    if (*l->keep) {
+        DWORD z; void *b = load(l->keep, (int64_t)strlen(l->keep), &z);
+        if (b && z > 1) { l->pcm = b; l->n = l->cap = z; l->state = 1; char h[32]; snprintf(h, sizeof h, "fed %d 1\n", gen); emit(h); } else free(b);
+    }
+    if (l->tries && l->state == 2) {
+        l->state = 0; l->refs = 2;
+        HANDLE t = CreateThread(0, 0, line_run, l, 0, 0);
+        if (t) CloseHandle(t); else { l->state = 2; l->refs = 1; }
+    }
+    EnterCriticalSection(&say_mu);
+    if (!more) { while (say_line) { Line *x = say_line; say_line = x->next; x->dead = 1; line_free(x); } say_cut++; }
+    Line **at = &say_line; while (*at) at = &(*at)->next;
+    *at = l;
+    LeaveCriticalSection(&say_mu);
+    SetEvent(say_ev);
 }
 
 /* ---- 업데이트 ---- */
@@ -767,6 +947,8 @@ static void begin(void) {
     }
     InitializeCriticalSection(&mu); InitializeCriticalSection(&surf_mu); InitializeCriticalSection(&say_mu);
     wake = CreateEventW(0, 0, 0, 0); ready = CreateEventW(0, 0, 0, 0); say_ev = CreateEventW(0, 0, 0, 0);
+    /* 다른 개발 도구용 깃허브 토큰이 코파일럿 로그인보다 먼저 쓰이면 "정책에 막힘"이 난다. 우리가 켜는 코파일럿에는 안 물려준다. */
+    SetEnvironmentVariableW(L"GH_TOKEN", 0); SetEnvironmentVariableW(L"GITHUB_TOKEN", 0);
     /* Jubo가 멈추면 이유가 여기 남는다. */
     wchar_t *log = place("error.txt", 9);
     _wfreopen(log, L"w", stderr);
@@ -902,15 +1084,7 @@ void __wrap_jubo_write_file(const uint8_t *p8, int64_t n, const uint8_t *d, int6
     else if (is(p, n, "say/", &k)) {
         /* say/번호/0: 하던 말을 끊고 새로, say/번호/1: 이어서 */
         if (!nums(p + k, n - k, v, 2, 0)) return;
-        wchar_t *w = wide((const char *)d, dn); size_t z = (wcslen(w) + 1) * sizeof *w;
-        Line *l = malloc(sizeof *l + z);
-        l->next = 0; l->gen = v[0]; memcpy(l->t, w, z); free(w);
-        EnterCriticalSection(&say_mu);
-        if (!v[1]) { while (say_line) { Line *x = say_line; say_line = x->next; free(x); } say_cut++; }
-        Line **e = &say_line; while (*e) e = &(*e)->next;
-        *e = l;
-        LeaveCriticalSection(&say_mu);
-        SetEvent(say_ev);
+        say(v[0], v[1], (const char *)d, dn);
     }
     else if (is(p, n, "open", &k)) {
         int64_t z; const char *u = (const char *)d;

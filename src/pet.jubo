@@ -21,14 +21,15 @@ struct Pet {
     x: f64, y: f64, vx: f64, vy: f64,        // 발 위치(화면 점)
     mode: i64, t: f64, left: f64,            // 하는 일, 시작한 지, 남은 시간
     goal: f64, face: f64,                    // 걸어갈 곳, 바라보는 방향(-1 왼쪽, 1 오른쪽, 0 앞)
-    pose: draw.Pose, squash: f64, blink: f64, idle: f64, seed: u64, level: f64, base: f64,
+    pose: draw.Pose, squash: f64, blink: f64, idle: f64, seed: u64, level: f64, base: f64, lips: f64,       // lips: 들리는 소리 크기(0~1), 모르면 -1
+   
     flat: flat.Pose, side: f64,              // 누리용 납작한 자세, 마지막으로 걸어간 쪽
     pace: f64, nap: f64,                     // 성격: 걸음 빠르기, 잠들 때까지 걸리는 시간
 }
 struct Room { l: f64, t: f64, r: f64, b: f64, cx: f64, cy: f64, ratio: f64, side: f64, free: bool, roam: bool }
 
 fn born(x: f64, y: f64, seed: u64) -> Pet {
-    return Pet { x: x, y: y, vx: 0.0, vy: 0.0, mode: FALL, t: 0.0, left: 0.0, goal: x, face: 0.0, pose: draw.rest(), squash: 0.0, blink: 2.0, idle: 0.0, seed: seed, level: 0.0, base: y, flat: flat.rest(), side: 1.0, pace: 1.0, nap: 240.0 }
+    return Pet { x: x, y: y, vx: 0.0, vy: 0.0, mode: FALL, t: 0.0, left: 0.0, goal: x, face: 0.0, pose: draw.rest(), squash: 0.0, blink: 2.0, idle: 0.0, seed: seed, level: 0.0, base: y, lips: -1.0, flat: flat.rest(), side: 1.0, pace: 1.0, nap: 240.0 }
 }
 fn luck(mut p: Pet) -> f64 {
     p.seed = p.seed *% 6364136223846793005 +% 1442695040888963407
@@ -49,6 +50,11 @@ fn hop(mut p: Pet, ratio: f64) {
     p.vy = -520.0 * ratio
 }
 fn walk_to(mut p: Pet, x: f64) { p.goal = x; set(mut p, WALK, 60.0) }
+// 소리 크기를 알면 거기에 맞추고, 모르면 흉내만 낸다.
+fn talk_mouth(p: Pet) -> f64 {
+    if p.lips >= 0.0 { return min(p.lips * 1.7, 1.0) }
+    return max(0.0, 0.42 + 0.42 * sin(p.t * 15.0) + 0.25 * sin(p.t * 9.3))
+}
 fn busy(p: Pet) -> bool { return p.mode == HEAR || p.mode == THINK || p.mode == TALK }
 fn asleep(p: Pet) -> bool { return p.mode == SLEEP }
 
@@ -190,7 +196,7 @@ fn _pose(mut p: Pet, w: Room, dt: f64) {
         q.arm_l.z = -0.35
         q.tail.z = sin(t * 5.0) * 0.16
     } else if p.mode == TALK {
-        q.mouth = max(0.0, 0.42 + 0.42 * sin(t * 15.0) + 0.25 * sin(t * 9.3))
+        q.mouth = talk_mouth(p)
         q.head.z = sin(t * 2.6) * 0.06
         q.head.x = sin(t * 5.2) * 0.04
         q.arm_l.z = 0.35 + sin(t * 3.1) * 0.35
@@ -324,7 +330,7 @@ fn _pose_flat(mut p: Pet, w: Room, dt: f64) {
         q.lean = sin(t * 1.6) * 0.03
         quick = 14.0
     } else if p.mode == TALK {
-        q.mouth = max(0.0, 0.42 + 0.42 * sin(t * 15.0) + 0.25 * sin(t * 9.3))
+        q.mouth = talk_mouth(p)
         q.lean = sin(t * 2.6) * 0.03
         q.arm_l = 0.2 + sin(t * 3.1) * 0.25
         q.arm_r = 0.05 + sin(t * 2.3 + 1.0) * 0.28

@@ -90,7 +90,7 @@ fn sentence_end(s: str, from: i64) -> i64 {
 fn gemini_error(status: i64, body: str) -> str {
     let why = or(json.get(body, ["error", "message"]), "")
     if status == 0 { return "인터넷이 안 돼. 연결을 확인해 줘." }
-    if status == 400 && has_text(why, "API key") || status == 401 || status == 403 { return "제미나이 키가 안 맞아. 나를 누르면 다시 넣을 수 있어." }
+    if status == 400 && has_text(why, "API key") || status == 401 || status == 403 && (len(why) == 0 || has_text(why, "API key")) { return "제미나이 키가 안 맞아. 나를 누르면 다시 넣을 수 있어." }
     if status == 429 { return "제미나이 사용 한도가 찼어. 조금 있다 다시 해 줘." }
     if status >= 500 { return "제미나이 서버가 바빠. 조금 있다 다시 해 줘." }
     if status == 200 { return "제미나이가 답을 못 만들었어. 다르게 물어봐 줘." }
@@ -101,8 +101,11 @@ fn copilot_body(who: str, past: [Turn], text: str) -> str {
     for t in past { if t.me { o += "사용자: " } else { o += "너: " }; o += t.text + "\n" }
     return o + "사용자: " + text + "\n\n위 마지막 말에 대한 네 답만 써라."
 }
+// 앱이 아니라 깃허브 계정 쪽에서 막은 것. 다시 물어도 같다.
+fn barred(out: str) -> bool { return has_text(out, "denied by policy") || has_text(out, "policy setting") }
 fn copilot_error(code: i64, out: str) -> str {
     if code == -1 { return "터미널용 깃허브 코파일럿(Copilot CLI)을 못 찾았어. VS Code 확장이나 데스크톱 앱과는 다른 거야. 나를 누르면 설치 창을 열게." }
+    if barred(out) { return "깃허브가 이 계정의 코파일럿을 막아 놨어. 코파일럿 구독이 없거나, 회사나 학교 관리자가 꺼 둔 거야." }
     if has_text(out, "uthenticat") || has_text(out, "/login") { return "깃허브 코파일럿 로그인이 필요해. 나를 누르면 로그인 창을 열게." }
     if has_text(out, "unknown option") || has_text(out, "unexpected argument") { return "코파일럿 CLI가 오래됐어. 나를 누르면 새 판을 깔게." }
     if code == 124 { return "코파일럿이 2분 동안 답이 없어서 멈췄어." }
@@ -211,6 +214,11 @@ test "제미나이 묻고 답하기" {
         None => fail("답을 못 읽음")
     }
     assert(!is_some(gemini_reply("")) && !is_some(gemini_reply(parts_text("{{\"candidates\":[]}}"))))
+}
+test "코파일럿이 막힘" {
+    let e = "Error: Access denied by policy settings\n\nYour Copilot CLI policy setting may be preventing access."
+    assert(barred(e) && !barred("응, 정책은 이래.") && has_text(copilot_error(1, e), "막아") && has_text(copilot_error(1, "No authentication information found. Run copilot login"), "로그인"))
+    assert(has_text(gemini_error(403, "{{\"error\":{{\"message\":\"API has not been used\"}}}}"), "403") && has_text(gemini_error(403, ""), "키"))
 }
 test "글 도구" {
     assert(cut("가나다", 4) == "가..." && cut("가", 9) == "가" && percent("가 a") == "%EA%B0%80%20a" && letters("가a나") == 3)

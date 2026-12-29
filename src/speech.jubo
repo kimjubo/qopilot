@@ -1,0 +1,44 @@
+// 사람 같은 목소리: 제미나이 TTS에 보낼 글 만들기. 소리를 받아 트는 일은 장치층이 한다.
+use json
+
+const MADE = "1"   // 목소리나 연기를 바꾸면 올린다. 저장해 둔 소리를 새로 만든다.
+const BEST = "gemini-3.8-flash-tts"
+const LIGHT = "gemini-3.8-flash-lite-tts"
+
+fn _clean(s: str) -> str {
+    // <...>은 연기 지시로 읽히므로 뺀다.
+    var o = ""
+    for b in s { if b == '<' || b == '>' || b < 32 { o += " " } else { push(mut o, b) } }
+    return o
+}
+fn _head(url: str, key: str) -> str { return "POST {url}\nContent-Type: application/json\nAccept: text/event-stream\nx-goog-api-key: {key}\n" }
+fn body(model: str, voice: str, style: str, text: str) -> str {
+    return "{{\"model\":\"{model}\",\"stream\":true,\"store\":false,\"input\":[{{\"type\":\"text\",\"text\":" + json.quote(_clean(text)) + ",\"annotations\":[{{\"type\":\"speech_metadata\",\"style\":" + json.quote(style) + "}}]}}],\"response_format\":{{\"type\":\"audio\"}},\"generation_config\":{{\"speech_config\":[{{\"voice\":\"{voice}\",\"language\":\"ko-KR\"}}]}}}}"
+}
+// 같은 모델을 부르는 다른 길. 앞의 것이 거절되면 쓴다.
+fn body_two(voice: str, style: str, text: str) -> str {
+    return "{{\"contents\":[{{\"role\":\"user\",\"parts\":[{{\"text\":" + json.quote(_clean(text)) + ",\"speechMetadata\":{{\"style\":" + json.quote(style) + "}}}}]}}],\"generationConfig\":{{\"responseModalities\":[\"AUDIO\"],\"speechConfig\":{{\"languageCode\":\"ko-KR\",\"voiceConfig\":{{\"prebuiltVoiceConfig\":{{\"voiceName\":\"{voice}\"}}}}}}}}}}"
+}
+// 앞에서부터 해 볼 요청 셋. two면 둘째 길이 먼저다.
+fn plan(base: str, key: str, voice: str, style: str, text: str, two: bool) -> str {
+    let one = _head(base + "/v1beta/interactions", key) + "Api-Revision: 2026-05-20\n\n" + body(BEST, voice, style, text)
+    let other = _head("{base}/v1beta/models/{BEST}:streamGenerateContent?alt=sse", key) + "\n" + body_two(voice, style, text)
+    let light = _head(base + "/v1beta/interactions", key) + "Api-Revision: 2026-05-20\n\n" + body(LIGHT, voice, style, text)
+    if two { return other + "\0" + one + "\0" + light }
+    return one + "\0" + other + "\0" + light
+}
+// 늘 하는 말은 한 번만 만들어 두고 다시 쓴다.
+fn keep(voice: str, style: str, text: str) -> str {
+    var h = 14695981039346656037 as u64
+    for b in MADE + voice + style + text { h = (h ^ b as u64) *% 1099511628211 }
+    return "voice/{voice}-{h}.pcm"
+}
+
+test "목소리 묻는 글" {
+    let b = body(BEST, "Kore", "밝게", "안녕 \"<laugh>너\"")
+    assert(or(json.get(b, ["input", "0", "text"]), "") == "안녕 \" laugh 너\"" && or(json.get(b, ["input", "0", "annotations", "0", "style"]), "") == "밝게")
+    assert(or(json.get(b, ["generation_config", "speech_config", "0", "voice"]), "") == "Kore" && or(json.get(b, ["response_format", "type"]), "") == "audio")
+    let c = body_two("Puck", "s", "t")
+    assert(or(json.get(c, ["contents", "0", "parts", "0", "speechMetadata", "style"]), "") == "s" && or(json.get(c, ["generationConfig", "speechConfig", "voiceConfig", "prebuiltVoiceConfig", "voiceName"]), "") == "Puck")
+    assert(keep("A", "b", "c") != keep("A", "b", "d") && keep("A", "b", "c") == keep("A", "b", "c"))
+}
