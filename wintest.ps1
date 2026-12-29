@@ -26,29 +26,19 @@ function Shot($n) { $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $m=N
 function Ask($t,$n,$w=7){ [W]::Go(); [W]::Btn(2);[W]::Btn(4);Start-Sleep -m 60;[W]::Btn(2);[W]::Btn(4); Start-Sleep 1; [System.Windows.Forms.SendKeys]::SendWait($t); Start-Sleep -m 300; [System.Windows.Forms.SendKeys]::SendWait("{ENTER}"); foreach($i in 1..$w){ Start-Sleep 1; Shot "$n$i" } }
 
 $d="$env:LOCALAPPDATA/Qopilot"; New-Item -ItemType Directory -Force $d | Out-Null
-Add-Type -AssemblyName System.Security
-$k=[Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($env:TOKEN),$null,'CurrentUser')
-$good=(Get-FileHash dist/Qopilot.exe -Algorithm SHA256).Hash
-function Case($name,$ref,$token) {
- "=== $name"
- $dir="$pwd/run-$name"; New-Item -ItemType Directory $dir | Out-Null; Copy-Item old.exe "$dir/Qopilot.exe"
- [IO.File]::WriteAllText("$d/config.txt","who=5`nai=0`nsize=1`nspeak=0`nfollow=0`nroam=0`nchatty=0`n")
- if ($token) { [IO.File]::WriteAllBytes("$d/github.key",$k) } else { Remove-Item "$d/github.key" -ErrorAction SilentlyContinue }
- $env:QOPILOT_REF=$ref
- $p=Start-Process "$dir/Qopilot.exe" -PassThru; Start-Sleep 19; Shot "$name-1"
- if ($token) {
-  [W]::Go(); Start-Sleep -m 100; [W]::Btn(2); Start-Sleep -m 80; [W]::Btn(4)
-  foreach($i in 1..14){ Start-Sleep -m 700; $p.Refresh(); if ($i -in 2,6,10,14) { Shot "$name-c$i" } }
- }
- $p.Refresh(); "old alive=$(!$p.HasExited)"
- "hash is new=$((Get-FileHash "$dir/Qopilot.exe" -Algorithm SHA256).Hash -eq $good) is old=$((Get-FileHash "$dir/Qopilot.exe" -Algorithm SHA256).Hash -eq (Get-FileHash old.exe -Algorithm SHA256).Hash)"
- Get-ChildItem $dir | ForEach-Object { "$($_.Name) $($_.Length)" }
- $r=@(Get-Process Qopilot -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "*run-$name*" }); "running=$($r.Count) " + ($r | ForEach-Object { "pid $($_.Id) v$($_.FileVersion)" })
- [W]::Key(17,$false);[W]::Key(18,$false);[W]::Key(81,$false);[W]::Key(81,$true);[W]::Key(18,$true);[W]::Key(17,$true); Start-Sleep 2; Shot "$name-hot"
- Get-Content "$d/config.txt" | Select-String 'git|update'
- Get-Content "$d/error.txt" -Encoding utf8
- $r | Stop-Process; Start-Sleep 1
+New-Item -ItemType Directory -Force "$env:LOCALAPPDATA/GitHubCopilotCLI" | Out-Null; Copy-Item pol.exe "$env:LOCALAPPDATA/GitHubCopilotCLI/copilot.exe"
+$n=Start-Process node "tts.mjs","$pwd/tts.log" -PassThru -NoNewWindow; Start-Sleep 2
+$env:QOPILOT_BASE='http://127.0.0.1:8099'; $env:QOPILOT_KEY='test-key-0000000000000000'; $env:GH_TOKEN='x'
+"devices: " + (Get-CimInstance Win32_SoundDevice | ForEach-Object Name)
+function Case($name,$tts,$ai) {
+ "=== $name"; Invoke-WebRequest "http://127.0.0.1:8099/tts/$tts" | Out-Null; '' | Set-Content tts.log
+ [IO.File]::WriteAllText("$d/config.txt","who=1`nai=$ai`nsize=1`nspeak=1`nfollow=0`nroam=0`nchatty=0`nupdate=0`n"); Remove-Item "$d/speed.txt" -ErrorAction SilentlyContinue
+ $p=Start-Process ./dev.exe -PassThru; Start-Sleep 7
+ Ask 'hello there' $name 14
+ Get-Content tts.log -Encoding utf8; Get-Content "$d/speed.txt" -Encoding utf8; Get-Content "$d/error.txt" -Encoding utf8
+ $p.Refresh(); "alive=$(!$p.HasExited)"; Get-ChildItem "$d/voice" -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name) $($_.Length)" }
+ $p | Stop-Process; Start-Sleep 1
 }
-if ($env:HOW -eq 'npm') { Case 'good' 'wintest' $true; Case 'notoken' 'wintest' $false }
-else { Case 'crash' '8ffca78d2c38160e93f29b349cf0f24d65f50d04' $true; Case 'hash' '4ae06ebd9bd999057394ba537ed74ba5ed74af59' $true; Case 'good' 'wintest' $true }
+if ($env:HOW -eq 'npm') { Case 'ok' 'ok' 0; Case 'policy' 'ok' 1 } else { Case 'q429' '429' 0; Case 'hang' 'hang' 0 }
+$n | Stop-Process
 exit 0
