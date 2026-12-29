@@ -7,6 +7,9 @@ cd "$(dirname "$0")"
 JUBO=${JUBO:-jubo}
 mkdir -p dist build
 W=x86_64-w64-mingw32
+# 버전은 세 군데가 같아야 한다. 다르면 업데이트가 끝없이 되풀이될 수 있다.
+V=$(sed -n 's/^const VERSION = "\(.*\)"$/\1/p' src/update.jubo)
+grep -q "\"FileVersion\", \"$V\"" host/app.rc && grep -q "version=\"$V.0\"" host/app.manifest || { echo "버전이 서로 다름: $V"; exit 1; }
 DEF=; OUT=dist/Qopilot.exe
 if [ "$1" = dev ]; then DEF=-DQOPILOT_DEV; OUT=build/Qopilot-dev.exe; fi
 $W-gcc -O2 -Wall $DEF -c host/host.c -o build/host.o
@@ -27,3 +30,5 @@ chmod +x build/clang
 QO=$PWD JUBO_CLANG=$PWD/build/clang JUBO_CACHE=$PWD/build/cache "$JUBO" build src/main.jubo --cpu x86-64-v2 -o $OUT
 ls -l $OUT
 python3 check.py $OUT
+# 앱이 읽는 업데이트 소식. main에 올리는 순간 배포된다.
+[ "$1" = dev ] || { echo "$V"; sha256sum $OUT | cut -d' ' -f1; cat NEWS.txt; } > dist/update.txt

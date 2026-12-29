@@ -78,6 +78,7 @@ static void emit(const char *h) { emit2(0, h, 0, 0); }
 #define WM_VOICETYPE (WM_APP + 5)
 #define WM_TIP (WM_APP + 6)
 #define WM_HELLO (WM_APP + 7)
+#define WM_HOTKEYS (WM_APP + 8)
 static HWND win[2], ask, edit;
 static HANDLE ready;
 static HINSTANCE inst;
@@ -146,6 +147,8 @@ static LRESULT CALLBACK pet_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_MENU: show_menu((char *)l); free((void *)l); return 0;
     case WM_TIP: tray(NIM_MODIFY, (wchar_t *)l); free((void *)l); return 0;
+    /* 단축키는 창을 만든 스레드에서만 걸고 풀 수 있다. */
+    case WM_HOTKEYS: if (w) RegisterHotKey(h, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q'); else UnregisterHotKey(h, 1); return 0;
     case WM_CLOSE: emit("close\n"); return 0;
     case WM_ENDSESSION: if (w) emit("close\n"); return 0;
     }
@@ -378,8 +381,8 @@ static HINTERNET net(void) {
     static HINTERNET s; static LONG lock;
     while (InterlockedCompareExchange(&lock, 1, 0)) Sleep(1);
     if (!s) {
-        s = WinHttpOpen(L"Qopilot/1.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, 0, 0, 0);
-        if (!s) s = WinHttpOpen(L"Qopilot/1.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 0, 0, 0);
+        s = WinHttpOpen(L"Qopilot", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, 0, 0, 0);
+        if (!s) s = WinHttpOpen(L"Qopilot", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, 0, 0, 0);
         if (s) WinHttpSetTimeouts(s, 10000, 10000, 30000, 60000);
     }
     InterlockedExchange(&lock, 0);
@@ -671,6 +674,80 @@ static DWORD WINAPI say_run(void *p) {
     return 0;
 }
 
+/* ---- 업데이트 ---- */
+static HANDLE only;                /* 하나만 켜지게 하는 표 */
+static DWORD old_pid;              /* 업데이트로 켜졌으면 옛 앱의 번호 */
+static const wchar_t ONLY[] = L"Local\\QopilotOnlyOne";
+static int sha256(const void *d, size_t n, char *hex) {
+    HCRYPTPROV c = 0; HCRYPTHASH h = 0; BYTE b[32]; DWORD z = sizeof b;
+    int ok = CryptAcquireContextW(&c, 0, 0, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) && CryptCreateHash(c, CALG_SHA_256, 0, 0, &h)
+          && CryptHashData(h, d, (DWORD)n, 0) && CryptGetHashParam(h, HP_HASHVAL, b, &z, 0);
+    if (h) CryptDestroyHash(h);
+    if (c) CryptReleaseContext(c, 0);
+    for (int i = 0; i < 32; i++) sprintf(hex + i * 2, "%02x", ok ? b[i] : 0);
+    return ok;
+}
+/* text = 해시 64자 + 새 exe. 확인하고, 자리를 바꾸고, 새 앱이 제대로 켜진 것을 보고 나서 끝난다. 안 켜지면 되돌린다.
+   결과: 1 파일이 다름, 2 폴더에 못 씀, 3 새 앱이 안 켜져서 되돌림 */
+static DWORD WINAPI update_run(void *p) {
+    Job *j = p;
+    char hex[65]; const char *exe = j->text + 64; size_t n = j->n - 64;
+    wchar_t me[MAX_PATH], new_[MAX_PATH + 8], old[MAX_PATH + 8], cmd[MAX_PATH + 64], name[64];
+    const char *bad = "update 1\n";
+    if (n < 4096 || memcmp(exe, "MZ", 2) || !sha256(exe, n, hex) || memcmp(hex, j->text, 64)) goto done;
+    bad = "update 2\n";
+    DWORD k = GetModuleFileNameW(0, me, MAX_PATH);
+    if (!k || k >= MAX_PATH) goto done;
+    _snwprintf(new_, MAX_PATH + 7, L"%ls.new", me); new_[MAX_PATH + 7] = 0;
+    _snwprintf(old, MAX_PATH + 7, L"%ls.old", me); old[MAX_PATH + 7] = 0;
+    HANDLE f = CreateFileW(new_, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0);
+    if (f == INVALID_HANDLE_VALUE) goto done;
+    BOOL ok = WriteFile(f, exe, (DWORD)n, &k, 0) && k == n && FlushFileBuffers(f);
+    CloseHandle(f);
+    /* 켜져 있는 exe는 지울 수는 없지만 이름은 바꿀 수 있다. */
+    if (!ok || !MoveFileExW(me, old, MOVEFILE_REPLACE_EXISTING)) { DeleteFileW(new_); goto done; }
+    if (!MoveFileExW(new_, me, 0)) { MoveFileExW(old, me, 0); DeleteFileW(new_); goto done; }
+    bad = "update 3\n";
+    _snwprintf(name, 63, L"Local\\QopilotReady-%lu", GetCurrentProcessId()); name[63] = 0;
+    HANDLE up[2] = {CreateEventW(0, TRUE, FALSE, name), 0};
+    CloseHandle(only); only = 0;
+    SendMessageW(win[0], WM_HOTKEYS, 0, 0);
+    _snwprintf(cmd, MAX_PATH + 63, L"\"%ls\" --updated %lu", me, GetCurrentProcessId()); cmd[MAX_PATH + 63] = 0;
+    STARTUPINFOW si = {.cb = sizeof si}; PROCESS_INFORMATION pi = {0};
+    if (CreateProcessW(me, cmd, 0, 0, FALSE, 0, 0, 0, &si, &pi)) {
+        up[1] = pi.hProcess;
+        if (WaitForMultipleObjects(2, up, FALSE, 30000) == WAIT_OBJECT_0) { tray(NIM_DELETE, 0); ExitProcess(0); }
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    }
+    CloseHandle(up[0]);
+    MoveFileExW(me, new_, MOVEFILE_REPLACE_EXISTING);
+    MoveFileExW(old, me, MOVEFILE_REPLACE_EXISTING);
+    DeleteFileW(new_);
+    only = CreateMutexW(0, FALSE, ONLY);
+    SendMessageW(win[0], WM_HOTKEYS, 1, 0);
+done:
+    emit(bad);
+    free(j->text); free(j);
+    return 0;
+}
+/* 새 앱: 첫 그림까지 그렸다고 알리고, 옛 앱이 끝나면 옛 파일을 지운다. */
+static DWORD WINAPI updated_run(void *p) {
+    (void)p;
+    wchar_t name[64], old[MAX_PATH + 8];
+    HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, old_pid);
+    _snwprintf(name, 63, L"Local\\QopilotReady-%lu", old_pid); name[63] = 0;
+    HANDLE e = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
+    if (e) { SetEvent(e); CloseHandle(e); }
+    if (h) { WaitForSingleObject(h, 30000); CloseHandle(h); }
+    DWORD k = GetModuleFileNameW(0, old, MAX_PATH);
+    if (!k || k >= MAX_PATH) return 0;
+    wcscat(old, L".old");
+    for (int i = 0; i < 20 && !DeleteFileW(old) && GetLastError() != ERROR_FILE_NOT_FOUND; i++) Sleep(500);
+    return 0;
+}
+
 /* ---- 시작 ---- */
 static const wchar_t RUN[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static void begin(void) {
@@ -681,7 +758,8 @@ static void begin(void) {
 #ifndef QOPILOT_DEV
     SetDllDirectoryW(L"");
 #endif
-    CreateMutexW(0, FALSE, L"Local\\QopilotOnlyOne");
+    { const wchar_t *u = wcsstr(GetCommandLineW(), L" --updated "); if (u) old_pid = wcstoul(u + 11, 0, 10); }
+    only = CreateMutexW(0, FALSE, ONLY);
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND h = FindWindowW(L"QopilotPet", L"Qopilot");
         if (h) PostMessageW(h, WM_HELLO, 0, 0);
@@ -779,6 +857,7 @@ void __wrap_jubo_read_file(Vec *out, const uint8_t *p8, int64_t n, int32_t line)
         give(out, b, z);
         return;
     }
+    if (is(p, n, "updated", &k)) { if (old_pid) give(out, "1", 1); return; }
     if (is(p, n, "autostart", &k)) { DWORD s = 0; if (!RegGetValueW(HKEY_CURRENT_USER, RUN, L"Qopilot", RRF_RT_REG_SZ, 0, 0, &s)) give(out, "1", 1); return; }
 #ifdef QOPILOT_DEV
     if (is(p, n, "env/", &k)) { char *b = calloc((size_t)(n - k) + 1, 1); memcpy(b, p + k, (size_t)(n - k)); char *e = getenv(b); if (e) give(out, e, (int64_t)strlen(e)); free(b); return; }
@@ -849,6 +928,8 @@ void __wrap_jubo_write_file(const uint8_t *p8, int64_t n, const uint8_t *d, int6
         }
         free(w);
     }
+    else if (is(p, n, "update", &k)) { if (dn > 64) job(update_run, 0, 0, d, dn); }
+    else if (is(p, n, "ready", &k)) { if (old_pid) { HANDLE t = CreateThread(0, 0, updated_run, 0, 0, 0); if (t) CloseHandle(t); } }
     else if (is(p, n, "autostart", &k)) {
         if (dn && d[0] == '1') {
             wchar_t me[MAX_PATH], q[MAX_PATH + 4];
